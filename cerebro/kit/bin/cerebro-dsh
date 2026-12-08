@@ -1,0 +1,24 @@
+#!/usr/bin/bash
+# Arranca la web de DeepSeek Harness y guarda la dirección de entrada (con su token) para la pantalla.
+# El token vale hasta que el proceso se reinicia; la pantalla siempre muestra el vigente.
+set -uo pipefail
+mkdir -p /run/cerebro
+NOMBRE="$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null || true)"
+ARGS=(--no-open --host 0.0.0.0 --port 3080 --trusted-host 10.42.0.1 --trusted-host "$(hostname)")
+# IPs de la red local (http://<ip> por el puerto 80, sin Tailscale)
+for ip in $(hostname -I 2>/dev/null); do
+  case "$ip" in 10.42.0.1|*:*) ;; *) ARGS+=(--trusted-host "$ip") ;; esac
+done
+if [[ -n "$NOMBRE" ]]; then
+  ARGS+=(--trusted-host "$NOMBRE" --public-url "https://$NOMBRE:8444/")
+fi
+export CEREBRO_OLLAMA_KEY=ollama
+cd "$HOME"
+dsh web "${ARGS[@]}" 2>&1 | while IFS= read -r linea; do
+  echo "$linea"
+  url="$(grep -oE 'https?://[^ ]+' <<<"$linea" | head -1)"
+  if [[ -n "$url" && "$url" == *"?"* ]]; then
+    umask 077
+    echo "$url" > /run/cerebro/url-ia.tmp && mv /run/cerebro/url-ia.tmp /run/cerebro/url-ia
+  fi
+done

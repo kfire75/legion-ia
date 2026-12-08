@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Actualiza Cerebro IA por internet, con firma y vuelta atrás automática.
+
+Disposición:  /opt/cerebro/versiones/<versión>/  (bin, lib.sh, portada, refind-tema, systemd, conf, VERSION, migrar)
+              /opt/cerebro/actual -> versiones/<versión>;  /opt/cerebro/{bin,lib.sh,portada,...} -> actual/...
+              Los datos NO se tocan: /etc/cerebro y /var/lib/cerebro.
+Origen:       un «Release» de GitHub (ACTUALIZAR_REPO, por defecto kfire75/legion-ia) con manifiesto.json,
+              manifiesto.json.minisig y el paquete .tar.zst; antes prueba el espejo del Cerebro (ACTUALIZAR_ESPEJO).
+              Canal «estable» = último Release; «pruebas» = el más nuevo aunque sea prerelease.
+Pasos:        manifiesto firmado (minisign, clave pública /etc/cerebro/actualizar.pub) → paquete con sha256 →
+              desempaquetar → «migrar» de la versión nueva → cambiar el enlace → unidades systemd → reiniciar
+              servicios → comprobar salud (Núcleo y portada). Si algo falla: vuelve a la versión anterior.
+
+  cerebro-actualizar            revisa e instala si hay versión nueva (el temporizador diario y el botón de Ajustes)
+  cerebro-actualizar --revisar  solo mira si hay versión nueva
+  cerebro-actualizar --volver   vuelve a la versión anterior
+Estado para la portada: /var/lib/cerebro/actualizar.json
+"""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+
+BASE = "/opt/cerebro"
+VERS = os.path.join(BASE, "versiones")
+ACTUAL = os.path.join(BASE, "actual")
+ENLACES = ("bin", "lib.sh", "portada", "refind-tema", "systemd", "conf", "VERSION")
+ESTADO = "/var/lib/cerebro/actualizar.json"
+CLAVE = os.environ.get("CEREBRO_CLAVE", "/etc/cerebro/actualizar.pub")
+SERVICIOS = ("cerebro-nucleo", "cerebro-portada", "cerebro-pantalla", "cerebro-wifi-propia", "cerebro-vigia", "cerebro-dsh")
+
+
+def conf(clave, defecto):
+    try:
+        for l in open("/etc/cerebro/nodo.conf"):
+            if l.strip().startswith(clave + "="):
+                return l.split("=", 1)[1].split("#")[0].strip().strip('"') or defecto
+    except OSError:
+        pass
+    return defecto
+
+
+def estado(**k):
+    try:
+        d = json.load(open(ESTADO))
+    except Exception:
+        d = {}
+    d.update(k, actual=version_actual(), revisado=time.strftime("%Y-%m-%d %H:%M"))
+    tmp = ESTADO + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, ESTADO)
+    print(k.get("mensaje") or k, flush=True)
+
+
+def version_actual():
+    try:
+        return open(os.path.join(ACTUAL, "VERSION")).read().split()[0]
+    except OSError:
+        return "0"
+
+
+def num(v):
+    return tuple(int(x) if x.isdigit() else 0 for x in v.replace("-", ".").split("."))
+
+
+def bajar(url, t=60):
+    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "legion-ia"}), timeout=t).read()
+
+
+def origenes():
+    """URLs base (que terminan en /) donde están manifiesto.json y el paquete, en orden de preferencia."""
+    out = []
+    espejo = conf("ACTUALIZAR_ESPEJO", "")
+    canal = conf("ACTUALIZAR_CANAL", "estable")
+    if espejo:
+        out.append(espejo.rstrip("/") + f"/{canal}/")
+    repo = conf("ACTUALIZAR_REPO", "kfire75/legion-ia")
+    if canal == "pruebas":
+        try:
+            rels = json.loads(bajar(f"https://api.github.com/repos/{repo}/releases?per_page=5"))
+            if rels:
+                out.append(f"https://github.com/{repo}/releases/download/{rels[0]['tag_name']}/")
+        except Exception as e:
+            print("github:", e)
+    out.append(f"https://github.com/{repo}/releases/latest/download/")
+    return out
+
+
+def verificar_firma(datos, firma):
+    """Firma minisign (Ed25519, formatos «Ed» y «ED» prehash BLAKE2b) sin depender del programa minisign."""
+    import base64
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    try:
+        pub = base64.b64decode([l for l in open(CLAVE).read().splitlines() if l and not l.startswith("untrusted")][0])
+        lineas = firma.decode().splitlines()
+        s = base64.b64decode(lineas[1])
+        comentario = lineas[2].split("trusted comment: ", 1)[1].encode()
+        global_ = base64.b64decode(lineas[3])
+        if pub[:2] != b"Ed" or s[2:10] != pub[2:10]:
+            return False
+        k = Ed25519PublicKey.from_public_bytes(pub[10:42])
+        mensaje = hashlib.blake2b(datos, digest_size=64).digest() if s[:2] == b"ED" else datos
+        k.verify(s[10:74], mensaje)
+        k.verify(global_, s[10:74] + comentario)
+        return True
+    except Exception as e:
+        print("firma:", e)
+        return False
+
+
+def buscar():
+    if not os.path.exists(CLAVE):
+        raise RuntimeError("falta la clave pública de actualizaciones")
+    ultimo = None
+    for base in origenes():
+        try:
+            m = bajar(base + "manifiesto.json")
+            s = bajar(base + "manifiesto.json.minisig")
+        except Exception as e:
+            ultimo = e
+            continue
+        if not verificar_firma(m, s):
+            ultimo = RuntimeError(f"firma NO válida en {base}: se ignora")
+            continue
+        man = json.loads(m)
+        man["_base"] = base
+        return man
+    raise RuntimeError(f"no hay actualizaciones publicadas todavía ({ultimo})")
+
+
+def poner_enlace(destino):
+    tmp = ACTUAL + ".nuevo"
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    os.symlink(os.path.relpath(destino, BASE), tmp)
+    os.replace(tmp, ACTUAL)            # cambio atómico
+    for e in ENLACES:
+        p = os.path.join(BASE, e)
+        if os.path.lexists(p) and not os.path.islink(p):
+            continue                    # nunca borra un directorio real
+        if not os.path.lexists(p):
+            os.symlink(os.path.join("actual", e), p)
+
+
+def instalar_unidades():
+    d = os.path.join(ACTUAL, "systemd")
+    for u in sorted(os.listdir(d)):
+        shutil.copy2(os.path.join(d, u), os.path.join("/etc/systemd/system", u))
+    subprocess.run(["systemctl", "daemon-reload"])
+
+
+def reiniciar():
+    for s in SERVICIOS:
+        subprocess.run(["systemctl", "try-restart", s + ".service"])
+
+
+def sano(espera=90):
+    fin = time.time() + espera
+    while time.time() < fin:
+        ok = 0
+        for url in ("http://127.0.0.1:4020/salud", "http://127.0.0.1:80/"):
+            try:
+                urllib.request.urlopen(url, timeout=5)
+                ok += 1
+            except urllib.error.HTTPError as e:
+                ok += e.code < 500       # 401 de la portada = está viva
+            except Exception:
+                pass
+        if ok == 2:
+            return True
+        time.sleep(5)
+    return False
+
+
+def anterior():
+    v = version_actual()
+    otras = sorted((x for x in os.listdir(VERS) if x != v and not x.endswith(".tmp")), key=num)
+    return otras[-1] if otras else None
+
+
+def volver(motivo):
+    a = anterior()
+    if not a:
+        estado(estado="error", mensaje=f"{motivo}; no hay versión anterior a la que volver")
+        return False
+    malo = version_actual()
+    poner_enlace(os.path.join(VERS, a))
+    instalar_unidades()
+    reiniciar()
+    estado(estado="revertido", mensaje=f"{motivo}: vuelvo a {a}", descartada=malo)
+    return True
+
+
+def instalar(man):
+    v = man["version"]
+    destino = os.path.join(VERS, v)
+    if num(v) <= num(version_actual()):
+        estado(estado="al_dia", mensaje=f"Cerebro IA {version_actual()} está al día", disponible=v)
+        return
+    try:
+        if json.load(open(ESTADO)).get("descartada") == v and "--forzar" not in sys.argv:
+            estado(estado="al_dia", mensaje=f"La {v} falló antes y se descartó; sigo en {version_actual()}")
+            return
+    except Exception:
+        pass
+    if num(version_actual()) < num(man.get("desde_minima", "0")):
+        estado(estado="error", mensaje=f"La {v} necesita al menos la {man['desde_minima']}: reinstala con la USB")
+        return
+    estado(estado="bajando", mensaje=f"Bajando Cerebro IA {v}…", disponible=v)
+    paquete = os.path.join("/var/lib/cerebro", "actualizacion.tar.zst")
+    subprocess.run(["/usr/bin/python3", os.path.join(BASE, "bin", "cerebro-bajar"), "archivo",
+                    man["_base"] + man["paquete"], paquete, man["sha256"]], check=True)
+    tmp = destino + ".tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    subprocess.run(["tar", "--zstd", "-xf", paquete, "-C", tmp, "--no-same-owner"], check=True)
+    os.remove(paquete)
+    if not open(os.path.join(tmp, "VERSION")).read().startswith(v):
+        raise RuntimeError("el paquete no trae la versión que dice el manifiesto")
+    os.chmod(tmp, 0o755)
+    shutil.rmtree(destino, ignore_errors=True)
+    os.replace(tmp, destino)
+    previa = version_actual()
+    estado(estado="instalando", mensaje=f"Instalando {v}…")
+    mig = os.path.join(destino, "migrar")
+    if os.path.exists(mig):
+        r = subprocess.run(["bash", mig, previa, v], capture_output=True, text=True)
+        open("/var/log/cerebro/actualizar.log", "a").write(r.stdout + r.stderr)
+        if r.returncode != 0:
+            estado(estado="error", mensaje=f"La migración a {v} falló; sigo en {previa}", descartada=v)
+            return
+    poner_enlace(destino)
+    instalar_unidades()
+    reiniciar()
+    if not sano():
+        volver(f"{v} no arrancó bien")
+        return
+    # guarda las 3 últimas versiones
+    for x in sorted((x for x in os.listdir(VERS) if not x.endswith(".tmp")), key=num)[:-3]:
+        shutil.rmtree(os.path.join(VERS, x), ignore_errors=True)
+    estado(estado="al_dia", mensaje=f"Actualizado a Cerebro IA {v}", desde=previa, notas=man.get("notas", ""))
+
+
+def main():
+    os.makedirs(VERS, exist_ok=True)
+    if "--volver" in sys.argv:
+        volver("vuelta atrás pedida")
+        return
+    try:
+        man = buscar()
+    except Exception as e:
+        estado(estado="sin_novedad", mensaje=str(e))
+        return
+    if "--revisar" in sys.argv:
+        estado(estado="disponible" if num(man["version"]) > num(version_actual()) else "al_dia",
+               disponible=man["version"], notas=man.get("notas", ""),
+               mensaje=f"Disponible {man['version']}" if num(man["version"]) > num(version_actual()) else "Al día")
+        return
+    try:
+        instalar(man)
+    except Exception as e:
+        estado(estado="error", mensaje=f"No se pudo actualizar: {e}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

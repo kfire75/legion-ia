@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Vigía del Nodo de agentes del Cerebro (servicio cerebro-vigia, siempre encendido).
+1) Energía: si no hay trabajo durante REPOSO_MINUTOS, descarga los modelos de la GPU (Ollama y ComfyUI)
+   y pone la CPU en modo ahorro; en cuanto llega trabajo, vuelve a modo rendimiento en ~5 s.
+2) Estado: /var/lib/cerebro/estado.json y una página en http://<ip>:4010 (red local y Tailscale),
+   con el enlace/QR para unir el nodo a Tailscale si todavía no está unido.
+3) Sirve en solo lectura los modelos (/modelos/comfyui/..., /modelos/ollama/...) para copiarlos
+   a la unidad de red o a otro nodo sin volver a bajarlos de internet."""
+import glob, html, json, os, re, socket, subprocess, threading, time, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+VAR = Path("/var/lib/cerebro"); ETC = Path("/etc/cerebro"); LOG = Path("/var/log/cerebro/vigia.log")
+ESTADO = VAR / "estado.json"
+RAICES = {"comfyui": Path("/opt/comfyui/models"), "ollama": Path("/usr/share/ollama/.ollama/models")}
+PUERTO = 4010
+
+
+def log(m):
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a") as f:
+        f.write(f"{time.strftime('%F %T')} {m}\n")
+
+
+def conf():
+    c = {"REPOSO_MINUTOS": "5", "UMBRAL_GPU": "10", "UMBRAL_CPU": "20", "EPP_TRABAJO": "balance_performance", "EPP_REPOSO": "power"}
+    p = ETC / "nodo.conf"
+    if p.exists():
+        for l in p.read_text().splitlines():
+            m = re.match(r'^([A-Z_]+)="?([^"#]*)"?', l.strip())
+            if m:
+                c[m.group(1)] = m.group(2).strip()
+    return c
+
+
+def sh(*a, t=15):
+    try:
+        return subprocess.run(a, capture_output=True, text=True, timeout=t).stdout
+    except Exception:
+        return ""
+
+
+def leer_json(p, defecto=None):
+    try:
+        return json.loads(Path(p).read_text())
+    except Exception:
+        return defecto if defecto is not None else {}
+
+
+def http(url, datos=None, t=4):
+    try:
+        req = urllib.request.Request(url, data=json.dumps(datos).encode() if datos is not None else None,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=t) as r:
+            return r.status, r.read()
+    except Exception:
+        return 0, b""
+
+
+# ------------------------------------------------------------------ medidas
+_cpu_prev = None
+def cpu_uso():
+    global _cpu_prev
+    v = [int(x) for x in open("/proc/stat").readline().split()[1:]]
+    ocio, total = v[3] + v[4], sum(v)
+    uso = 0.0
+    if _cpu_prev:
+        dt = total - _cpu_prev[1]
+        uso = 100.0 * (1 - (ocio - _cpu_prev[0]) / dt) if dt else 0.0
+    _cpu_prev = (ocio, total)
+    return round(uso, 1)
+
+
+_rapl_prev = None
+def cpu_vatios():
+    global _rapl_prev
+    f = Path("/sys/class/powercap/intel-rapl:0/energy_uj")
+    try:
+        e, t = int(f.read_text()), time.time()
+    except Exception:
+        return None
+    w = None
+    if _rapl_prev and e >= _rapl_prev[0]:
+        w = round((e - _rapl_prev[0]) / 1e6 / (t - _rapl_prev[1]), 1)
+    _rapl_prev = (e, t)
+    return w
+
+
+def gpus():
+    out = sh("nvidia-smi", "--query-gpu=index,name,memory.total,memory.used,utilization.gpu,power.draw,temperature.gpu,pstate",
+             "--format=csv,noheader,nounits")
+    r = []
+    for l in out.strip().splitlines():
+        c = [x.strip() for x in l.split(",")]
+        if len(c) < 8:
+            continue
+        def num(x):
+            try:
+                return float(x)
+            except Exception:
+                return None
+        r.append({"indice": int(c[0]), "nombre": c[1], "vram_gb": round(num(c[2]) / 1024, 1) if num(c[2]) else None,
+                  "vram_usada_gb": round(num(c[3]) / 1024, 1) if num(c[3]) is not None else None,
+                  "uso": num(c[4]), "vatios": num(c[5]), "temp": num(c[6]), "pstate": c[7]})
+    return r
+
+
+def comfy_instancias():
+    r = []
+    for p in range(8188, 8196):
+        cod, cuerpo = http(f"http://127.0.0.1:{p}/queue", t=2)
+        if cod == 200:
+            try:
+                q = json.loads(cuerpo)
+                cola = len(q.get("queue_running", [])) + len(q.get("queue_pending", []))
+            except Exception:
+                cola = 0
+            r.append({"puerto": p, "gpu": p - 8188, "ok": True, "cola": cola})
+    return r
+
+
+def epp(valor):
+    hechos = 0
+    for g in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
+        try:
+            if Path(g).read_text().strip() != "powersave" and "powersave" in Path(g).with_name("scaling_available_governors").read_text():
+                Path(g).write_text("powersave")
+        except Exception:
+            pass
+    for f in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference"):
+        try:
+            disp = Path(f).with_name("energy_performance_available_preferences").read_text().split()
+            v = valor if valor in disp else ("power" if "power" in valor else "balance_performance")
+            Path(f).write_text(v); hechos += 1
+        except Exception:
+            pass
+    return hechos
+
+
+def a_reposo(comfy):
+    descargados = []
+    for c in comfy:
+        http(f"http://127.0.0.1:{c['puerto']}/free", {"unload_models": True, "free_memory": True}, t=10)
+    cod, cuerpo = http("http://127.0.0.1:11434/api/ps", t=4)
+    if cod == 200:
+        fijo = conf().get("MODELO_RAPIDO", "gemma4:e4b-it-qat")  # el Núcleo lo mantiene siempre cargado
+        for m in json.loads(cuerpo).get("models", []):
+            if m["name"] == fijo:
+                continue
+            http("http://127.0.0.1:11434/api/generate", {"model": m["name"], "keep_alive": 0}, t=30)
+            descargados.append(m["name"])
+    return descargados
+
+
+# ------------------------------------------------------------------ estado
+def construir_estado(energia, gp, comfy, cache):
+    ahora = time.time()
+    if ahora - cache.get("lento_t", 0) > 30:
+        cod, cuerpo = http("http://127.0.0.1:11434/api/tags", t=4)
+        cache["instalados"] = sorted(m["name"] for m in json.loads(cuerpo).get("models", [])) if cod == 200 else []
+        cod, cuerpo = http("http://127.0.0.1:11434/api/version", t=3)
+        cache["ollama_v"] = json.loads(cuerpo).get("version") if cod == 200 else None
+        st = os.statvfs("/")
+        cache["disco_libre_gb"] = round(st.f_bavail * st.f_frsize / 1e9)
+        cache["servicios"] = {u: sh("systemctl", "is-active", u).strip() for u in
+                              ["ollama", "tailscaled", "cerebro-tailscale", "cerebro-panel", "cerebro-fases", "cerebro-modelos", "docker"]}
+        cache["lento_t"] = ahora
+    cod, cuerpo = http("http://127.0.0.1:11434/api/ps", t=3)
+    cargados = [m["name"] for m in json.loads(cuerpo).get("models", [])] if cod == 200 else []
+    instalados = cache.get("instalados", [])
+    nivel = "grande" if any((g.get("vram_gb") or 0) >= 20 for g in gp) else "mediano" if any((g.get("vram_gb") or 0) >= 12 for g in gp) else "pequeno"
+    funciones = []
+    if nivel == "grande" and "qwen3.8:27b-mlx" in instalados:
+        funciones += ["jefe", "juez", "codigo-dificil"]
+    if "qwen3-vl:8b-instruct" in instalados:
+        funciones += ["vision", "clasificar"]
+    fases_dir = VAR / "fases"
+    ts_url = (VAR / "tailscale-url").read_text().strip() if (VAR / "tailscale-url").exists() else None
+    ts_ip = (VAR / "tailscale-ip").read_text().strip() if (VAR / "tailscale-ip").exists() else None
+    cpu_modelo = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "?")
+    nucleos = len({(l.split(":")[1].strip()) for l in open("/proc/cpuinfo") if l.startswith("core id")}) or os.cpu_count()
+    return {
+        "nombre": socket.gethostname(), "persona": (leer_json(ETC / "persona.json") or {}).get("nombre"), "tipo": "cerebro-agentes", "kit": (ETC / "instalado").read_text().strip() if (ETC / "instalado").exists() else None,
+        "actualizado": time.strftime("%F %T"), "encendido_desde": sh("uptime", "-s").strip(),
+        "instalacion": leer_json(VAR / "fase.json"),
+        "fases_ok": sorted(p.stem for p in fases_dir.glob("*.ok")),
+        "avisos": sorted(p.stem for p in list(fases_dir.glob("*.error")) + list(fases_dir.glob("*.aviso"))),
+        "red": leer_json(VAR / "red.json"),
+        "tailscale": {"ip": ts_ip, "unido": bool(ts_ip), "enlace_para_unir": ts_url},
+        "hardware": {"cpu": cpu_modelo, "nucleos": nucleos, "hilos": os.cpu_count(),
+                     "ram_gb": round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9),
+                     "disco_libre_gb": cache.get("disco_libre_gb"), "gpus": gp, "nivel": nivel},
+        "energia": energia,
+        "ollama": {"version": cache.get("ollama_v"), "puerto": 11434, "instalados": instalados, "en_memoria": cargados},
+        "comfyui": comfy,
+        "funciones_para_la_puerta": funciones,
+        "modelos": leer_json(VAR / "modelos.json"),
+        "servicios": cache.get("servicios", {}),
+    }
+
+
+# ------------------------------------------------------------------ página
+def pagina(e):
+    ts = e["tailscale"]; red = e.get("red") or {}; ins = e.get("instalacion") or {}; en = e.get("energia") or {}
+    qr = ""
+    if ts.get("enlace_para_unir"):
+        svg = sh("qrencode", "-t", "SVG", "-m", "2", "-s", "6", ts["enlace_para_unir"])
+        qr = f"""<div class="card aviso"><b>Falta unir este nodo al Cerebro (Tailscale).</b><br>
+        Escanea el código con el celular o toca el botón, inicia sesión y aprueba.<div class="qr">{svg}</div>
+        <a class="boton" href="{html.escape(ts['enlace_para_unir'])}">Unir al Cerebro</a></div>"""
+    filas_g = "".join(f"<tr><td>{g['indice']}</td><td>{html.escape(g['nombre'])}</td><td>{g['vram_usada_gb']}/{g['vram_gb']} GB</td>"
+                      f"<td>{g['uso']}%</td><td>{g['vatios']} W</td><td>{g['temp']}°C · {g['pstate']}</td></tr>" for g in e["hardware"]["gpus"])
+    m = e.get("modelos") or {}
+    prog = ""
+    if m:
+        prog = (f"Ollama {m.get('ollama_hechos', len(m.get('ollama', [])))}/{m.get('ollama_total', '?')} · "
+                f"ComfyUI {m.get('comfy_hechos', len(m.get('comfyui', [])))}/{m.get('comfy_total', '?')} · {html.escape(str(m.get('estado', '')))}"
+                + (f" · ahora: {html.escape(str(m.get('ollama_actual') or m.get('comfy_actual')))}" if (m.get('ollama_actual') or m.get('comfy_actual')) else ""))
+    servs = " ".join(f"<span class='{'ok' if v == 'active' else 'mut'}'>{html.escape(k)}</span>" for k, v in e.get("servicios", {}).items())
+    return f"""<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="10"><title>{html.escape(e['nombre'])}</title><style>
+:root{{--bg:#0f1115;--fg:#e8e8e8;--mut:#9aa0a6;--card:#171a21;--line:#2a2f3a;--ok:#3ecf6e;--av:#ffb84d}}
+body{{font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg);margin:0 auto;padding:16px;max-width:900px}}
+h1{{font-size:21px;margin:4px 0}} h2{{font-size:15px;color:var(--mut);margin:18px 0 6px}}
+.card{{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;overflow-x:auto}}
+.aviso{{border-color:var(--av)}} .qr svg{{width:220px;height:220px;background:#fff;border-radius:8px;margin:10px 0}}
+.boton{{display:inline-block;background:var(--ok);color:#000;padding:10px 16px;border-radius:8px;text-decoration:none;font-weight:600}}
+table{{border-collapse:collapse;width:100%}} td,th{{padding:5px 8px;border-bottom:1px solid var(--line);text-align:left}}
+.ok{{color:var(--ok)}} .mut{{color:var(--mut)}} code{{background:#232835;padding:1px 5px;border-radius:4px}}
+</style></head><body>
+<h1>🧠 {html.escape(e['nombre'])}</h1>
+<div class="mut">Nodo de agentes del Cerebro · actualizado {e['actualizado']} · se refresca solo</div>
+{qr}
+<h2>Instalación</h2><div class="card"><b>{html.escape(str(ins.get('fase', '')))}</b>: {html.escape(str(ins.get('detalle', '')))}<br>
+<span class="mut">Hecho: {', '.join(e['fases_ok']) or '—'}{(' · Avisos: ' + ', '.join(e['avisos'])) if e['avisos'] else ''}</span><br>
+<span class="mut">Modelos:</span> {prog or '—'}</div>
+<h2>Red</h2><div class="card">IP local <b>{html.escape(str(red.get('ip', '?')))}</b> ({html.escape(str(red.get('modo', '')))}) · Tailscale <b>{html.escape(str(ts.get('ip') or 'sin unir'))}</b><br>
+<span class="mut">Ollama :11434 · ComfyUI :8188+ · SSH :22/:2222 · Cockpit :9090</span></div>
+<h2>Energía</h2><div class="card">Modo <b>{html.escape(str(en.get('modo')))}</b> desde {html.escape(str(en.get('desde')))} · CPU {en.get('cpu_uso')}% · CPU {en.get('cpu_w')} W · GPU {en.get('gpu_w')} W</div>
+<h2>GPU</h2><div class="card"><table><tr><th>#</th><th>GPU</th><th>VRAM</th><th>Uso</th><th>Consumo</th><th>Temp</th></tr>{filas_g or '<tr><td colspan=6>sin GPU</td></tr>'}</table></div>
+<h2>Modelos</h2><div class="card">En memoria: {html.escape(', '.join(e['ollama']['en_memoria']) or 'ninguno (reposo)')}<br>
+<span class="mut">Instalados: {html.escape(', '.join(e['ollama']['instalados']) or '—')}</span><br>
+ComfyUI: {', '.join(f":{c['puerto']} (cola {c['cola']})" for c in e['comfyui']) or '—'} · Para la puerta: {', '.join(e['funciones_para_la_puerta']) or '—'}</div>
+<h2>Servicios</h2><div class="card">{servs}</div>
+<p class="mut">{html.escape(e['hardware']['cpu'])} · {e['hardware']['nucleos']} núcleos / {e['hardware']['hilos']} hilos · {e['hardware']['ram_gb']} GB RAM · disco libre {e['hardware']['disco_libre_gb']} GB · <a class="mut" href="/estado.json">estado.json</a></p>
+</body></html>"""
+
+
+class Web(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def enviar(self, cod, cuerpo, tipo):
+        self.send_response(cod); self.send_header("Content-Type", tipo); self.send_header("Content-Length", str(len(cuerpo)))
+        self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(cuerpo)
+
+    def do_GET(self):
+        ruta = self.path.split("?")[0]
+        e = leer_json(ESTADO)
+        if ruta in ("/", "/index.html"):
+            return self.enviar(200, pagina(e).encode() if e else b"arrancando...", "text/html; charset=utf-8")
+        if ruta == "/estado.json":
+            return self.enviar(200, json.dumps(e, ensure_ascii=False, indent=1).encode(), "application/json")
+        if ruta.startswith("/modelos/"):
+            return self.archivo(ruta)
+        self.enviar(404, b"no", "text/plain")
+
+    def archivo(self, ruta):
+        partes = ruta.split("/", 3)
+        if len(partes) < 3 or partes[2] not in RAICES:
+            return self.enviar(404, b"no", "text/plain")
+        raiz = RAICES[partes[2]].resolve()
+        p = (raiz / urllib.request.url2pathname(partes[3] if len(partes) > 3 else "")).resolve()
+        if raiz not in p.parents and p != raiz:
+            return self.enviar(403, b"no", "text/plain")
+        if p.is_dir():
+            lista = [{"nombre": x.name, "dir": x.is_dir(), "bytes": x.stat().st_size if x.is_file() else None} for x in sorted(p.iterdir())
+                     if not x.name.endswith(".parcial")]
+            return self.enviar(200, json.dumps(lista, ensure_ascii=False).encode(), "application/json")
+        if not p.is_file():
+            return self.enviar(404, b"no", "text/plain")
+        tam = p.stat().st_size; ini, fin = 0, tam - 1
+        rng = re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range", "") or "")
+        if rng and (rng.group(1) or rng.group(2)):
+            if rng.group(1):
+                ini = int(rng.group(1)); fin = int(rng.group(2)) if rng.group(2) else tam - 1
+            else:
+                ini = tam - int(rng.group(2))
+            self.send_response(206); self.send_header("Content-Range", f"bytes {ini}-{fin}/{tam}")
+        else:
+            self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream"); self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(fin - ini + 1)); self.end_headers()
+        with p.open("rb") as f:
+            f.seek(ini); falta = fin - ini + 1
+            while falta > 0:
+                b = f.read(min(8 << 20, falta))
+                if not b:
+                    break
+                self.wfile.write(b); falta -= len(b)
+
+
+# ------------------------------------------------------------------ bucle
+def main():
+    VAR.mkdir(parents=True, exist_ok=True)
+    srv = ThreadingHTTPServer(("0.0.0.0", PUERTO), Web)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    c = conf()
+    reposo_s = float(c["REPOSO_MINUTOS"]) * 60
+    modo, desde, ultimo_trabajo = None, time.strftime("%F %T"), time.time()
+    cache, ultimo_estado = {}, 0
+    cpu_uso(); cpu_vatios()
+    log("vigía en marcha")
+    while True:
+        time.sleep(5)
+        try:
+            uso = cpu_uso(); cw = cpu_vatios(); gp = gpus(); comfy = comfy_instancias()
+            trabajando = (uso >= float(c["UMBRAL_CPU"]) or any((g["uso"] or 0) >= float(c["UMBRAL_GPU"]) for g in gp)
+                          or any(x["cola"] > 0 for x in comfy))
+            if trabajando:
+                ultimo_trabajo = time.time()
+                if modo != "trabajo":
+                    epp(c["EPP_TRABAJO"]); modo, desde = "trabajo", time.strftime("%F %T"); log(f"modo trabajo (CPU {uso}%)")
+            elif time.time() - ultimo_trabajo >= reposo_s and modo != "reposo":
+                fuera = a_reposo(comfy); epp(c["EPP_REPOSO"]); modo, desde = "reposo", time.strftime("%F %T")
+                log(f"modo reposo: modelos descargados {fuera or 'ninguno'}")
+            elif modo is None:
+                epp(c["EPP_TRABAJO"]); modo = "espera"
+            if time.time() - ultimo_estado >= 10:
+                gw = round(sum(g["vatios"] or 0 for g in gp), 1) if gp else None
+                energia = {"modo": modo, "desde": desde, "cpu_uso": uso, "cpu_w": cw, "gpu_w": gw,
+                           "reposo_en_s": max(0, int(reposo_s - (time.time() - ultimo_trabajo))) if modo != "reposo" else 0}
+                e = construir_estado(energia, gp, comfy, cache)
+                t = ESTADO.with_suffix(".tmp"); t.write_text(json.dumps(e, ensure_ascii=False, indent=1)); t.replace(ESTADO)
+                ultimo_estado = time.time()
+        except Exception as ex:
+            log(f"error: {ex}")
+
+
+if __name__ == "__main__":
+    main()

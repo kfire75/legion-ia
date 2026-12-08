@@ -1,0 +1,14 @@
+[Unit]
+Description=Cerebro IA: Núcleo (orquestador de modelos, energía y rutas Legion/Cerebro/Claude, 127.0.0.1:4020)
+After=network.target ollama.service
+Wants=ollama.service
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/cerebro/bin/cerebro-nucleo
+Restart=always
+RestartSec=3
+# earlyoom y el kernel lo dejan para el final: la portada y el Núcleo nunca se cuelgan
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target

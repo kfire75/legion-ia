@@ -1,0 +1,9 @@
+[Unit]
+Description=Cerebro IA: buscar e instalar actualizaciones (firmadas; vuelve atrás si fallan)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/cerebro/bin/cerebro-actualizar
+Nice=10

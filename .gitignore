@@ -1,0 +1,10 @@
+# Secretos: nunca al repositorio (viven solo en la Mac)
+CONSOLA.txt
+WIFI-PROPIA.txt
+llaves/ssh.pub
+tailscale-key.txt
+*.key
+*.iso
+*.zim
+.DS_Store
+__pycache__/

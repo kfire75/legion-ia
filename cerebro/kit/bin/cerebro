@@ -1,0 +1,28 @@
+#!/bin/bash
+# Atajos del Nodo de agentes del Cerebro.
+case "${1:-estado}" in
+  estado)
+    python3 - <<'PY'
+import json
+e = json.load(open("/var/lib/cerebro/estado.json"))
+r, t, en = e.get("red", {}), e.get("tailscale", {}), e.get("energia", {})
+print(f"{e['nombre']}  ·  IP local {r.get('ip')}  ·  Tailscale {t.get('ip') or 'SIN UNIR'}")
+print(f"Instalación: {e['instalacion'].get('fase')} - {e['instalacion'].get('detalle')}")
+print(f"Energía: {en.get('modo')} (CPU {en.get('cpu_w')} W, GPU {en.get('gpu_w')} W)")
+for g in e["hardware"]["gpus"]:
+    print(f"GPU {g['indice']}: {g['nombre']} {g['vram_usada_gb']}/{g['vram_gb']} GB, {g['uso']}%, {g['vatios']} W")
+print("Ollama en memoria:", ", ".join(e["ollama"]["en_memoria"]) or "ninguno")
+print("Modelos:", (e.get("modelos") or {}).get("estado", "-"), " · Funciones para la puerta:", ", ".join(e["funciones_para_la_puerta"]) or "-")
+if e.get("avisos"): print("Avisos:", ", ".join(e["avisos"]))
+if t.get("enlace_para_unir"): print("Unir a Tailscale:", t["enlace_para_unir"])
+PY
+    ;;
+  log) tail -n "${2:-60}" /var/log/cerebro/fases.log /var/log/cerebro/modelos.log 2>/dev/null ;;
+  instalar) sudo systemctl restart cerebro-fases ;;
+  modelos) sudo systemctl restart cerebro-modelos; echo "Bajando modelos en segundo plano (cerebro log)" ;;
+  reposo) sudo systemctl restart cerebro-vigia; echo "El vigía pasa a reposo tras el tiempo sin trabajo" ;;
+  actualizar)
+    echo "Actualiza todo (incluidos kernel y driver NVIDIA) y reinicia. Hazlo cuando el nodo no esté trabajando."
+    sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get -y full-upgrade && sudo systemctl reboot ;;
+  *) echo "uso: cerebro [estado|log|instalar|modelos|reposo|actualizar]" ;;
+esac

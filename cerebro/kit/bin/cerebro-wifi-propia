@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Wi-Fi de la Legion sin teclado.
+
+- Si no hay internet durante 60 s, la Legion crea su propia Wi-Fi «Legion-IA» (10.42.0.1); la clave sale en la TV.
+- Con el celular conectado a «Legion-IA», http://10.42.0.1:8080 muestra las redes cercanas: eliges la de casa
+  (o la del hotel), escribes la clave y la Legion se conecta y la recuerda.
+- Mientras tanto la IA también funciona sin internet en http://10.42.0.1 (cuando ya está instalada).
+Estado para la pantalla: /run/cerebro/red (con-internet | wifi-propia | conectando | sin-wifi) y /run/cerebro/wifi-aviso.
+"""
+import html
+import os
+import socket
+import subprocess
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+RUN = "/run/cerebro"
+def conf(clave, defecto):
+    try:
+        for linea in open("/etc/cerebro/nodo.conf"):
+            if linea.strip().startswith(clave + "="):
+                return linea.split("=", 1)[1].split("#")[0].strip().strip('"') or defecto
+    except OSError:
+        pass
+    return defecto
+
+
+SSID_PROPIA = conf("WIFI_PROPIA", "Legion-IA")   # se vuelve a leer cada vez que se crea (cambia con el nombre)
+PERSONA = "/etc/cerebro/persona.json"
+
+
+def persona():
+    try:
+        import json
+        return json.load(open(PERSONA)).get("nombre", "")
+    except Exception:
+        return ""
+CON_PROPIA = "cerebro-propia"
+PUERTO = 8080
+os.makedirs(RUN, exist_ok=True)
+bloqueo = threading.Lock()
+redes_vistas = []          # [(ssid, señal, seguridad)]
+
+
+def escribir(nombre, texto):
+    tmp = os.path.join(RUN, nombre + ".tmp")
+    with open(tmp, "w") as f:
+        f.write(texto)
+    os.replace(tmp, os.path.join(RUN, nombre))
+
+
+def leer(nombre):
+    try:
+        with open(os.path.join(RUN, nombre)) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def nmcli(*args, t=60):
+    r = subprocess.run(["nmcli", *args], capture_output=True, text=True, timeout=t)
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def hay_internet():
+    for destino in (("1.1.1.1", 443), ("8.8.8.8", 53)):
+        try:
+            socket.create_connection(destino, timeout=4).close()
+            return True
+        except OSError:
+            pass
+    return False
+
+
+def interfaz_wifi():
+    _, out = nmcli("-t", "-f", "DEVICE,TYPE", "device", t=15)
+    return next((l.split(":")[0] for l in out.splitlines() if l.endswith(":wifi")), "")
+
+
+def propia_activa():
+    _, out = nmcli("-t", "-f", "NAME", "connection", "show", "--active", t=15)
+    return CON_PROPIA in out.splitlines()
+
+
+def escanear():
+    global redes_vistas
+    _, out = nmcli("-t", "-f", "SSID,SIGNAL,SECURITY", "device", "wifi", "list", "--rescan", "yes", t=40)
+    vistas = {}
+    for l in out.splitlines():
+        partes = l.replace("\\:", "\x00").split(":")
+        if len(partes) < 3 or not partes[0] or partes[0] == SSID_PROPIA:
+            continue
+        ssid = partes[0].replace("\x00", ":")
+        senal = int(partes[1] or 0)
+        if ssid not in vistas or vistas[ssid][1] < senal:
+            vistas[ssid] = (ssid, senal, partes[2])
+    if vistas:
+        redes_vistas = sorted(vistas.values(), key=lambda r: -r[1])
+
+
+def clave_propia():
+    try:
+        return open("/etc/cerebro/wifi-propia").read().strip()
+    except OSError:
+        return ""
+
+
+def subir_propia():
+    global SSID_PROPIA
+    SSID_PROPIA = conf("WIFI_PROPIA", "Legion-IA")
+    dev, clave = interfaz_wifi(), clave_propia()
+    if not dev or not clave:
+        escribir("red", "sin-wifi"); return False
+    escanear()   # antes de crear la Wi-Fi propia: luego la tarjeta no puede buscar redes
+    cod, out = nmcli("device", "wifi", "hotspot", "ifname", dev, "con-name", CON_PROPIA,
+                     "ssid", SSID_PROPIA, "password", clave)
+    if cod == 0:
+        nmcli("connection", "modify", CON_PROPIA, "connection.autoconnect", "no")
+        escribir("red", "wifi-propia")
+        subprocess.run(["systemctl", "try-restart", "cerebro-dsh.service"])
+        return True
+    escribir("wifi-aviso", f"No pude crear la Wi-Fi propia: {out[-120:]}")
+    return False
+
+
+def conectar(ssid, clave):
+    with bloqueo:
+        escribir("red", "conectando")
+        escribir("wifi-aviso", f"Conectando a «{ssid}»…")
+        nmcli("connection", "down", CON_PROPIA, t=20)
+        time.sleep(3)
+        nmcli("device", "wifi", "rescan", t=20)
+        time.sleep(5)
+        args = ["device", "wifi", "connect", ssid] + (["password", clave] if clave else [])
+        cod, out = nmcli(*args, t=90)
+        for _ in range(12):
+            if cod == 0 and hay_internet():
+                escribir("red", "con-internet")
+                escribir("wifi-aviso", f"Conectada a «{ssid}»")
+                subprocess.run(["systemctl", "try-restart", "cerebro-dsh.service", "cerebro-fases.service"])
+                return
+            time.sleep(5)
+        escribir("wifi-aviso", f"No pude conectar a «{ssid}»: revisa la clave e inténtalo otra vez")
+        subir_propia()
+
+
+PAGINA_NOMBRE = """<!doctype html><html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Legion · Bienvenida</title>
+<style>body{{font-family:-apple-system,system-ui,sans-serif;background:#0b0f1a;color:#eef1f7;margin:0;padding:24px}}
+h1{{font-size:24px}}p{{color:#a7b0c3}}input,button{{width:100%;font-size:20px;padding:14px;margin:8px 0;
+border-radius:12px;border:1px solid #3c4864;background:#141a2c;color:#eef1f7;box-sizing:border-box}}
+button{{background:#3d8bff;border:0;font-weight:600}}</style>
+</head><body><h1>¡Hola! ¿Cómo te llamas?</h1>
+<p>Tu Legion te saludará por tu nombre y llevará tu nombre en la red. Lo puedes cambiar luego en Ajustes.</p>
+<form method="post" action="/nombre">
+<input name="nombre" placeholder="Tu nombre" maxlength="40" autocomplete="given-name" required autofocus>
+<button>Seguir</button></form></body></html>"""
+
+PAGINA = """<!doctype html><html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Legion · Wi-Fi</title>
+<style>body{{font-family:-apple-system,system-ui,sans-serif;background:#0b0f1a;color:#eef1f7;margin:0;padding:24px}}
+h1{{font-size:22px}}p{{color:#a7b0c3}}select,input,button{{width:100%;font-size:18px;padding:14px;margin:8px 0;
+border-radius:12px;border:1px solid #3c4864;background:#141a2c;color:#eef1f7;box-sizing:border-box}}
+button{{background:#3d8bff;border:0;font-weight:600}}.aviso{{background:#1b2440;padding:12px;border-radius:10px}}</style>
+</head><body>{saludo}<h1>Conectar la Legion a internet</h1>
+<p>Elige tu Wi-Fi y escribe su clave. La Legion la recordará.</p>
+{aviso}
+<form method="post" action="/conectar">
+<select name="ssid">{opciones}<option value="">Otra red (escríbela abajo)…</option></select>
+<input name="otra" placeholder="Nombre de otra red (opcional)" autocapitalize="off" autocorrect="off">
+<input name="clave" type="password" placeholder="Clave de la Wi-Fi" autocapitalize="off" autocorrect="off">
+<button>Conectar</button></form>
+<p>Cuando se conecte, vuelve a la TV: allí verás la dirección de la IA.</p>
+<p><a style="color:#5fb4ff" href="/buscar">Buscar redes otra vez</a></p></body></html>"""
+
+
+class Web(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def enviar(self, cuerpo, cod=200):
+        b = cuerpo.encode()
+        self.send_response(cod)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        if not persona() and not self.path.startswith("/wifi"):
+            self.enviar(PAGINA_NOMBRE.format()); return
+        if self.path.startswith("/buscar") and not propia_activa():
+            escanear()
+        opciones = "".join(f'<option value="{html.escape(s, True)}">{html.escape(s)} ({n}%)</option>'
+                           for s, n, _ in redes_vistas)
+        aviso = leer("wifi-aviso")
+        p = persona()
+        self.enviar(PAGINA.format(opciones=opciones, saludo=f"<p>Hola, {html.escape(p)} 👋</p>" if p else "",
+                                  aviso=f'<p class="aviso">{html.escape(aviso)}</p>' if aviso else ""))
+
+    def do_POST(self):
+        largo = int(self.headers.get("Content-Length") or 0)
+        datos = urllib.parse.parse_qs(self.rfile.read(min(largo, 4096)).decode("utf-8", "replace"))
+        if self.path.startswith("/nombre"):
+            nombre = datos.get("nombre", [""])[0].strip()
+            if nombre:
+                subprocess.run(["/opt/cerebro/bin/cerebro-nombre", nombre], capture_output=True, timeout=30)
+            self.enviar('<meta http-equiv="refresh" content="0;url=/wifi">'); return
+        ssid = (datos.get("otra", [""])[0].strip() or datos.get("ssid", [""])[0].strip())
+        clave = datos.get("clave", [""])[0]
+        if not ssid:
+            self.enviar('<meta http-equiv="refresh" content="0;url=/">'); return
+        threading.Thread(target=conectar, args=(ssid, clave), daemon=True).start()
+        self.enviar(f"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<body style="font-family:system-ui;background:#0b0f1a;color:#eef1f7;padding:24px">
+<h2>Conectando a «{html.escape(ssid)}»…</h2><p>La Wi-Fi {SSID_PROPIA} se apaga un momento. Mira la TV:
+si la clave está bien, allí aparece la dirección de la IA. Si no, la Wi-Fi {SSID_PROPIA} vuelve en 1-2 minutos.</p></body>""")
+
+
+def main():
+    srv = ThreadingHTTPServer(("0.0.0.0", PUERTO), Web)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    sin_red_desde = None
+    while True:
+        if not bloqueo.locked():
+            if propia_activa():
+                if leer("red") != "wifi-propia":
+                    escribir("red", "wifi-propia")
+            elif hay_internet():
+                sin_red_desde = None
+                if leer("red") != "con-internet":
+                    escribir("red", "con-internet")
+            else:
+                sin_red_desde = sin_red_desde or time.time()
+                if time.time() - sin_red_desde >= 60:
+                    subir_propia()
+                    sin_red_desde = None
+        time.sleep(10)
+
+
+if __name__ == "__main__":
+    main()

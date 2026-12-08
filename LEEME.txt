@@ -1,0 +1,104 @@
+CEREBRO IA PARA LA LEGION GO — ISO de instalación automática (7 dic 2026)
+=======================================================================
+Base: kit del nodo de agentes del Cerebro (mini PC Ryzen 7 255, misma Radeon 780M), copiado de
+MEJORA CONTINUA/ECC AGENTES/ISO NODO AGENTES/kit-agentes (el original no se tocó).
+
+QUÉ HACE LA USB
+- Borra el SSD de la Legion y crea: ESP 1 GB + Cerebro IA 150 GB (Ubuntu Server 24.04 mínimo).
+  EL RESTO DEL SSD QUEDA LIBRE para instalar después Bazzite (TV y Juegos) con su propia USB.
+- Si la Legion ya tiene Cerebro IA, no reinstala: avisa y arranca desde el disco.
+- Instala solo a los 10 segundos (no hace falta teclado). Tarda unos 20-30 min y reinicia sola.
+
+PRIMER ARRANQUE (se ve en la TV)
+- Sin Wi-Fi configurada: la Legion crea la Wi-Fi «Legion-IA». Conecta el celular, escanea el QR de la TV
+  (http://10.42.0.1:8080), elige tu Wi-Fi y escribe su clave. Luego sigue sola (unos 30-40 min con descargas).
+- Tailscale (nombre legion-ia; con tailscale-key.txt entra sola, sin ella la TV muestra un QR para aprobarla).
+- Ollama con la Radeon 780M (Vulkan) y los modelos ya incluidos en la USB: Gemma 4 E4B (rápido) y 12B (profundo).
+- DeepSeek Harness (web) con los modelos de la Legion y un buscador web propio (DuckDuckGo).
+- Publica la web: https://legion-ia.<tu-tailnet>.ts.net (Tailscale) y http://<ip-local> (en casa).
+- Sin internet: crea la Wi-Fi «Legion-IA» (clave en WIFI-PROPIA.txt y en la TV) → http://10.42.0.1
+- Menú de arranque rEFInd con el tema «¿Qué quieres hacer?» (TV y Juegos / Cerebro IA).
+- Alta en el Cerebro: página :4010, latido en el panel, usuario cerebro, llaves SSH de los nodos y de la Mac.
+- La TV muestra: «Para usar la IA, conéctate en: …» con QR a la PORTADA (lleva la clave de entrada):
+  Chat (DeepSeek Harness), Imágenes (ComfyUI + SDXL Lightning, también como herramienta del chat), Claude,
+  Wi-Fi, voz «toca y habla», batería, temperatura y velocidad del modelo.
+- Puertos: portada :80 (Tailscale 443), chat :3080 (8444), ComfyUI :8188 (8443), Wi-Fi :8080, estado :4010.
+
+CONSTRUIR LA ISO (en la Mac)
+  1) python3 bajar-debs.py <ubuntu.iso> ~/Downloads/cerebro-ia/debs   (paquetes para arrancar sin internet)
+  2) bash construir-iso.sh ~/Downloads/cerebro-ia/ubuntu-24.04.5-live-server-amd64.iso ~/Downloads/cerebro-ia/models <salida.iso>
+  Opcional: tailscale-key.txt en la carpeta LEGION GO. La ISO se queda en la Mac, nunca en GitHub. USB de 32 GB o más.
+  Construida 7-dic-2026: ~/Downloads/cerebro-ia/Cerebro-IA-Legion.iso (17,4 GB)
+
+EN LA LEGION
+- BIOS: Secure Boot = Disabled (rEFInd y Bazzite lo necesitan así).
+- Consola: usuario cerebro, contraseña en CONSOLA.txt (la misma de los nodos). SSH solo con llave.
+- «cerebro estado», «cerebro log». Registro del primer arranque: /var/log/cerebro/fases.log
+- Otra Wi-Fi de viaje: sin internet la Legion vuelve a crear «Legion-IA»; desde el celular, http://10.42.0.1:8080
+- Claude Code: instalado para el usuario cerebro; iniciar sesión una vez con «claude» (por SSH).
+
+==============================================================================
+ v1.5 «NÚCLEO» (7-dic-2026)
+==============================================================================
+Qué añade:
+- cerebro-nucleo (127.0.0.1:4020, en la portada como /nucleo/): una sola dirección compatible
+  con OpenAI. El chat de DeepSeek Harness (modelos «Auto», «Rápido», «Profundo»), la portada y la
+  voz le hablan solo a él. Decide la ruta de cada pedido:
+    privado            -> siempre en la Legion (nunca Cerebro ni Claude)
+    normal             -> Gemma 4 E4B (rápido, sin «pensar», siempre cargado)
+    «a fondo/razona»   -> Gemma 4 12B (se carga solo; se va a los 5 min sin uso)
+    muy largo/pesado   -> nodo GPU del Cerebro por Tailscale (PUERTA de nodo.conf); si no responde, 12B
+    «usa Claude»       -> solo devuelve el enlace a claude.ai (en v1.5 no manda nada a la nube)
+  Memoria: un modelo grande a la vez; si quedan < 9 GB libres descarga el rápido y ComfyUI antes
+  del 12B; la herramienta de imágenes le avisa y vacía la memoria. zram 8 GB + earlyoom.
+  Cola con prioridad: voz > chat > lotes.
+- Energía: perfiles silencio 9 W / equilibrado 15 W / turbo 28 W (ryzenadj; si no, platform_profile
+  o power-profiles-daemon). Auto: batería -> silencio, enchufada -> equilibrado, 12B o imágenes ->
+  turbo; > 85 °C baja uno; < 20 % de batería solo el rápido. Límite de carga 80 % si el kernel lo
+  permite. Apaga la pantalla interna rota.
+- cerebro-medir: mide tok/s reales y memoria pico de los dos modelos (primer arranque y botón).
+- Wikipedia offline: Wikipedia en español (versión «mini», resúmenes) y Wikivoyage vienen en la USB.
+  cerebro-wikipedia.timer revisa cada mes (y el botón «Actualizar» de Ajustes): baja la Wikipedia
+  completa sin imágenes (~13 GB) solo enchufada, sin datos del celular y con espacio; comprueba el
+  sha256 y cambia sin cortar el servicio. El chat la consulta con la herramienta «wikipedia».
+- Portada nueva (Portada · Chat · Voz · Router · Ajustes) y pantalla de la TV con hora, QR y estado.
+
+Prueba desde el celular (criterio de «hecho»):
+ 1. Desenchufa: la barra de la portada pasa a «silencio».
+ 2. Chat en «Privado»: el punto sale cian o violeta, nunca verde.
+ 3. «Razona a fondo …»: punto violeta; en Ajustes el 12B aparece cargado y a los 5 min vuelve el E4B.
+ 4. Ajustes > Medidas reales muestra los tok/s medidos en esta Legion.
+
+==============================================================================
+ DOS USB LIGERAS (8-dic-2026) — cada una cabe en una USB de 8 GB (ISO de 4,1 GB)
+==============================================================================
+Construir (en la Mac):
+  MODO=completa ./construir-iso.sh ~/Downloads/cerebro-ia/ubuntu-24.04.5-live-server-amd64.iso
+      -> ~/Downloads/cerebro-ia/Legion-Completa.iso
+  MODO=solo-ia  ./construir-iso.sh ~/Downloads/cerebro-ia/ubuntu-24.04.5-live-server-amd64.iso
+      -> ~/Downloads/cerebro-ia/Cerebro-IA-DualBoot.iso
+  (MODELOS=<carpeta ollama> KIWIX=<carpeta *.zim> los mete igualmente en la USB, si se quiere sin internet)
+
+USB A «Legion completa» — BORRA TODO
+  - La TV avisa «ESTA USB BORRA TODO» 30 s (mantener el botón de encendido para cancelar).
+  - Deja ESP 1 GB · Cerebro IA 150 GB · partición «bazzite» con el resto.
+  - En el primer arranque (con Wi-Fi) baja e instala Bazzite TV (ghcr.io/kfire75/bazzite-deck-tvbox)
+    con bootc en su partición; crea el usuario de la TV «legion» (UID 1000, misma contraseña de consola),
+    con el que Bazzite entra solo al modo Steam. rEFInd queda primero.
+
+USB B «Solo Cerebro IA» — NO BORRA NADA (nombre por defecto legion-ia-2, Wi-Fi «Legion-IA-2»)
+  - planear-espacio.py guarda la tabla de particiones (sfdisk --json) y usa un hueco SIN PARTICIONAR
+    de 81 GB o más (ESP propia 1 GB + Cerebro 80-150 GB). Todas las particiones existentes van con
+    preserve: true y su posición/tipo/UUID/nombre exactos; nunca se toca la ESP de otro sistema.
+  - Bazzite sin hueco: si su btrfs (sin cifrar, último del disco) tiene sitio de sobra por dentro
+    (lo necesario + 20 GB), la TV avisa 30 s y achicar-btrfs.sh lo achica con btrfs check antes y después.
+  - Si no hay sitio: la TV dice cuántos GB liberar (y cómo en Windows o Bazzite) y se apaga sin tocar nada.
+  - BitLocker: aviso en la TV (Windows puede pedir la clave de recuperación la primera vez).
+  - Al final verifica que las particiones viejas quedaron idénticas:
+    /var/log/cerebro/particiones-verificacion.txt (hash antes/después).
+
+Primer arranque (las dos): la TV muestra el QR de la Wi-Fi propia; en el celular primero se pregunta
+el NOMBRE de quien la usa (saludo en portada/TV/voz; equipo legion-ia-<nombre>, Wi-Fi Legion-IA-<Nombre>;
+se cambia en Ajustes), luego la Wi-Fi. Después baja, por orden y reanudando si se corta:
+Gemma 4 E4B -> (Bazzite, solo A) -> Gemma 4 12B -> ComfyUI + SDXL Lightning (sha256 de Hugging Face)
+-> Wikipedia sin imágenes 13 GB (sha256 del .meta4; solo enchufada). El avance sale en la TV.

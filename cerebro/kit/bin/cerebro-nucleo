@@ -1,0 +1,728 @@
+#!/usr/bin/env python3
+"""Núcleo de la Legion IA (v1.5): decide qué modelo vive en los 16 GB y dónde corre cada pedido.
+
+Una sola dirección compatible con OpenAI en 127.0.0.1:4020 (la portada la publica en /nucleo/).
+El chat (DeepSeek Harness), la portada y la voz le hablan solo a él:
+
+  POST /v1/chat/completions   OpenAI con streaming. Extra opcional: "privado": true, "prioridad": "voz|chat|lote".
+                              Devuelve la cabecera X-Legion-Ruta y "legion_ruta" en la respuesta (último trozo).
+  GET  /v1/models             auto, rapido, profundo y los modelos locales
+  GET  /estado                memoria, modelo cargado, batería, temperatura, vatios, perfil, Cerebro, tok/s, cola, Wikipedia
+  POST /perfil                {"perfil": "auto|silencio|equilibrado|turbo"}
+  POST /privado               {"privado": true|false}   modo privado global (nada sale de la Legion)
+  POST /modelo                {"cargar": "profundo"} o {"descargar": "profundo"}
+  GET  /medidas               resultado de cerebro-medir ·  POST /medir lo lanza otra vez
+  POST /imagenes              {"activo": true|false}  lo llama la herramienta de imágenes antes y después de ComfyUI
+  POST /wikipedia/actualizar  lanza la actualización de Wikipedia (respeta cargador, datos móviles y espacio)
+  GET  /red                   datos del router de viaje (solo lectura en v1.5)
+
+Rutas: legion (Gemma 4 E4B, siempre cargado) · profundo (Gemma 4 12B, se descarga a los 5 min)
+       · cerebro (nodo GPU de casa por Tailscale) · claude (en v1.5 solo da el enlace; no manda nada a la nube).
+"""
+import glob
+import heapq
+import http.client
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PUERTO = int(os.environ.get("PUERTO", "4020"))
+OLLAMA = ("127.0.0.1", int(os.environ.get("OLLAMA_PUERTO", "11434")))
+COMFY = "http://127.0.0.1:8188"
+VAR = "/var/lib/cerebro"
+PREFS = f"{VAR}/nucleo.json"
+MEDIDAS = f"{VAR}/medidas.json"
+KIWIX_ESTADO = f"{VAR}/kiwix/estado.json"
+
+
+def conf():
+    c = {"MODELO_RAPIDO": "gemma4:e4b-it-qat", "MODELO_PROFUNDO": "gemma4:12b-it-qat",
+         "PUERTA": "", "CEREBRO_MODELO": "", "MEM_MIN_PROFUNDO_GB": "9", "LIMITE_CARGA": "80",
+         "TEMP_MAX": "85", "BATERIA_MIN": "20", "TOKENS_PESADO": "6000"}
+    try:
+        for linea in open("/etc/cerebro/nodo.conf"):
+            m = re.match(r'^\s*([A-Z_]+)=("?)(.*?)\2\s*(#.*)?$', linea)
+            if m:
+                c[m.group(1)] = m.group(3)
+    except OSError:
+        pass
+    return c
+
+
+C = conf()
+RAPIDO, PROFUNDO = C["MODELO_RAPIDO"], C["MODELO_PROFUNDO"]
+ALIAS = {"auto": None, "rapido": "rapido", "rápido": "rapido", "legion": "rapido", "profundo": "profundo",
+         RAPIDO: "rapido", PROFUNDO: "profundo", "cerebro": "cerebro", "claude": "claude"}
+MODELO_DE = {"rapido": RAPIDO, "profundo": PROFUNDO}
+
+
+def log(m):
+    print(time.strftime("%F %T"), m, flush=True)
+
+
+def leer(p, defecto=""):
+    try:
+        with open(p) as f:
+            return f.read().strip()
+    except OSError:
+        return defecto
+
+
+def escribir(p, texto):
+    try:
+        with open(p, "w") as f:
+            f.write(str(texto))
+        return True
+    except OSError:
+        return False
+
+
+def json_de(p, defecto=None):
+    try:
+        with open(p) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return defecto
+
+
+def guardar_json(p, d):
+    t = p + ".tmp"
+    with open(t, "w") as f:
+        json.dump(d, f, ensure_ascii=False, indent=1)
+    os.replace(t, p)
+
+
+# ------------------------------------------------------------------ Ollama
+def ollama(metodo, ruta, datos=None, t=10):
+    con = http.client.HTTPConnection(*OLLAMA, timeout=t)
+    con.request(metodo, ruta, body=json.dumps(datos) if datos is not None else None,
+                headers={"Content-Type": "application/json"})
+    r = con.getresponse()
+    cuerpo = r.read()
+    con.close()
+    return r.status, (json.loads(cuerpo) if cuerpo[:1] in (b"{", b"[") else {})
+
+
+def cargados():
+    try:
+        return [m["name"] for m in ollama("GET", "/api/ps", t=4)[1].get("models", [])]
+    except Exception:
+        return []
+
+
+def esta(modelo):
+    return modelo in cargados()
+
+
+def fijar(modelo, keep):
+    """Carga (o refresca) un modelo con su tiempo de vida: -1 siempre, "5m", 0 lo descarga."""
+    try:
+        ollama("POST", "/api/generate", {"model": modelo, "keep_alive": keep}, t=300)
+        return True
+    except Exception as ex:
+        log(f"ollama {modelo} keep_alive={keep}: {ex}")
+        return False
+
+
+def comfy_libre():
+    try:
+        req = urllib.request.Request(COMFY + "/free", data=b'{"unload_models":true,"free_memory":true}',
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=10).read()
+    except Exception:
+        pass
+
+
+def meminfo():
+    d = {}
+    for linea in leer("/proc/meminfo").splitlines():
+        k, _, v = linea.partition(":")
+        d[k] = int(v.split()[0]) / 1048576 if v.strip() else 0
+    return round(d.get("MemTotal", 0), 1), round(d.get("MemAvailable", 0), 1)
+
+
+# ------------------------------------------------------------------ estado compartido
+E = {"perfil": "auto", "perfil_activo": None, "privado": False, "metodo_energia": None,
+     "bateria": None, "cargando": None, "temp_c": None, "vatios": None, "limite_carga": None,
+     "cerebro_en_linea": False, "cerebro_modelo": None, "tok_s": {}, "ultima_ruta": None,
+     "imagenes": False, "imagenes_desde": 0, "bateria_baja": False, "caliente": False}
+E.update({k: v for k, v in (json_de(PREFS, {}) or {}).items() if k in ("perfil", "privado")})
+for k, v in ((json_de(MEDIDAS, {}) or {}).get("modelos") or {}).items():
+    if v.get("gen_tok_s"):
+        E["tok_s"][k] = v["gen_tok_s"]
+CANDADO = threading.Lock()
+
+
+def guardar_prefs():
+    try:
+        guardar_json(PREFS, {"perfil": E["perfil"], "privado": E["privado"]})
+    except OSError as ex:
+        log(f"no pude guardar preferencias: {ex}")
+
+
+class Cola:
+    """Una generación local a la vez (una sola GPU). Prioridad: voz (0) > chat (1) > lote (2)."""
+
+    def __init__(self):
+        self.c = threading.Condition()
+        self.espera = []
+        self.ocupado = False
+        self.n = 0
+
+    def entrar(self, prio):
+        with self.c:
+            self.n += 1
+            ticket = (prio, self.n)
+            heapq.heappush(self.espera, ticket)
+            while self.ocupado or self.espera[0] != ticket:
+                self.c.wait(60)
+            heapq.heappop(self.espera)
+            self.ocupado = True
+
+    def salir(self):
+        with self.c:
+            self.ocupado = False
+            self.c.notify_all()
+
+    def largo(self):
+        return len(self.espera) + (1 if self.ocupado else 0)
+
+
+COLA = Cola()
+
+
+# ------------------------------------------------------------------ memoria
+def preparar(ruta):
+    """Deja sitio para el modelo que va a correr. Devuelve la ruta final (profundo puede bajar a rapido)."""
+    if ruta == "profundo" and E["bateria_baja"]:
+        return "rapido"
+    _, libre = meminfo()
+    if ruta == "profundo" and not esta(PROFUNDO):
+        if libre < float(C["MEM_MIN_PROFUNDO_GB"]):
+            log(f"memoria libre {libre} GB: descargo el rápido y ComfyUI para cargar el profundo")
+            fijar(RAPIDO, 0)
+            comfy_libre()
+    if ruta == "rapido" and esta(PROFUNDO) and libre < 6:
+        fijar(PROFUNDO, 0)
+    return ruta
+
+
+def vigilante_memoria():
+    """El rápido siempre cargado: si nada ocupa la GPU, lo vuelve a fijar. Con batería baja, fuera el profundo."""
+    while True:
+        time.sleep(15)
+        try:
+            if E["imagenes"] and time.time() - E["imagenes_desde"] > 900:
+                E["imagenes"] = False  # por si la herramienta de imágenes no avisó al terminar
+            if E["imagenes"] or COLA.largo():
+                continue
+            ahora = cargados()
+            if E["bateria_baja"] and PROFUNDO in ahora:
+                log("batería baja: descargo el modelo profundo")
+                fijar(PROFUNDO, 0)
+                ahora = cargados()
+            if not ahora:
+                fijar(RAPIDO, -1)
+        except Exception as ex:
+            log(f"vigilante de memoria: {ex}")
+
+
+# ------------------------------------------------------------------ energía
+def bateria():
+    for b in sorted(glob.glob("/sys/class/power_supply/BAT*")):
+        cap = leer(b + "/capacity")
+        estado = leer(b + "/status")
+        ac = any(leer(a + "/online") == "1" for a in glob.glob("/sys/class/power_supply/*")
+                 if leer(a + "/type") in ("Mains", "USB", "USB_PD", "USB_C"))
+        return (int(cap) if cap.isdigit() else None), (estado in ("Charging", "Full") or ac or estado == "Not charging"), b
+    return None, True, None  # sin batería = enchufada
+
+
+def temperatura():
+    for h in glob.glob("/sys/class/hwmon/hwmon*"):
+        if leer(h + "/name") == "k10temp":
+            v = leer(h + "/temp1_input")
+            if v.isdigit():
+                return round(int(v) / 1000)
+    for h in glob.glob("/sys/class/hwmon/hwmon*"):
+        if leer(h + "/name") == "amdgpu":
+            v = leer(h + "/temp1_input")
+            if v.isdigit():
+                return round(int(v) / 1000)
+    return None
+
+
+def vatios(bat, cargando):
+    if bat and not cargando:
+        p = leer(bat + "/power_now")
+        if p.isdigit() and int(p) > 0:
+            return round(int(p) / 1e6, 1)
+        i, v = leer(bat + "/current_now"), leer(bat + "/voltage_now")
+        if i.isdigit() and v.isdigit() and int(i) > 0:
+            return round(int(i) * int(v) / 1e12, 1)
+    for h in glob.glob("/sys/class/hwmon/hwmon*"):
+        if leer(h + "/name") == "amdgpu":
+            for f in ("power1_average", "power1_input"):
+                p = leer(f"{h}/{f}")
+                if p.isdigit():
+                    return round(int(p) / 1e6, 1)
+    return None
+
+
+PERFILES = ["silencio", "equilibrado", "turbo"]
+RYZENADJ = {"silencio": (9000, 10000, 9000), "equilibrado": (15000, 18000, 15000), "turbo": (28000, 30000, 28000)}
+PLATAFORMA = {"silencio": ["low-power", "quiet", "cool"], "equilibrado": ["balanced"],
+              "turbo": ["performance", "balanced-performance"]}
+PPD = {"silencio": "power-saver", "equilibrado": "balanced", "turbo": "performance"}
+
+
+def aplicar_perfil(p):
+    """ryzenadj (límites en vatios) y, si no hay, perfil de la plataforma o power-profiles-daemon."""
+    stapm, fast, slow = RYZENADJ[p]
+    if os.path.exists("/usr/local/bin/ryzenadj"):
+        r = subprocess.run(["/usr/local/bin/ryzenadj", f"--stapm-limit={stapm}", f"--fast-limit={fast}",
+                            f"--slow-limit={slow}"], capture_output=True, text=True, timeout=10)
+        if r.returncode == 0 and "fail" not in (r.stdout + r.stderr).lower():
+            return "ryzenadj"
+    disp = leer("/sys/firmware/acpi/platform_profile_choices").split()
+    for op in PLATAFORMA[p]:
+        if op in disp and escribir("/sys/firmware/acpi/platform_profile", op):
+            return "platform_profile"
+    try:
+        if subprocess.run(["powerprofilesctl", "set", PPD[p]], capture_output=True, timeout=10).returncode == 0:
+            return "power-profiles-daemon"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def apagar_pantalla_interna():
+    for b in glob.glob("/sys/class/backlight/*"):
+        escribir(b + "/brightness", "0")
+        escribir(b + "/bl_power", "4")
+
+
+def limite_carga(bat):
+    if not bat:
+        return None
+    f = bat + "/charge_control_end_threshold"
+    if not os.path.exists(f):
+        return None
+    lim = C.get("LIMITE_CARGA", "80")
+    if lim.isdigit() and leer(f) != lim:
+        escribir(f, lim)
+    v = leer(f)
+    return int(v) if v.isdigit() else None
+
+
+def bucle_energia():
+    apagar_pantalla_interna()
+    ultimo_aplicado, ultimo_t, antes_cargando = None, 0, None
+    while True:
+        try:
+            cap, cargando, bat = bateria()
+            temp = temperatura()
+            E.update(bateria=cap, cargando=cargando, temp_c=temp, vatios=vatios(bat, cargando),
+                     limite_carga=limite_carga(bat))
+            E["bateria_baja"] = bool(cap is not None and not cargando and cap < int(C["BATERIA_MIN"]))
+            # calor con histéresis: baja un perfil a partir de TEMP_MAX y vuelve por debajo de TEMP_MAX-7
+            if temp is not None:
+                if temp >= int(C["TEMP_MAX"]):
+                    E["caliente"] = True
+                elif temp < int(C["TEMP_MAX"]) - 7:
+                    E["caliente"] = False
+            if E["perfil"] in PERFILES:
+                obj = E["perfil"]
+            elif not cargando:
+                obj = "silencio"
+            else:
+                pesado = E["imagenes"] or esta(PROFUNDO)
+                obj = "turbo" if pesado else "equilibrado"
+            if E["caliente"] and obj != "silencio":
+                obj = PERFILES[PERFILES.index(obj) - 1]
+            # el firmware a veces devuelve los límites: se aplican de nuevo cada minuto
+            if obj != ultimo_aplicado or time.time() - ultimo_t > 60:
+                metodo = aplicar_perfil(obj)
+                if obj != ultimo_aplicado:
+                    log(f"perfil {obj} ({metodo or 'sin control de potencia'})")
+                ultimo_aplicado, ultimo_t = obj, time.time()
+                E.update(perfil_activo=obj, metodo_energia=metodo)
+            if antes_cargando is False and cargando:
+                # se enchufó: si Wikipedia esperaba el cargador, que lo intente ya
+                if (json_de(KIWIX_ESTADO, {}) or {}).get("estado") == "esperando_cargador":
+                    subprocess.run(["systemctl", "start", "--no-block", "cerebro-wikipedia.service"])
+            antes_cargando = cargando
+        except Exception as ex:
+            log(f"energía: {ex}")
+        time.sleep(5)
+
+
+# ------------------------------------------------------------------ Cerebro de casa
+def puerta():
+    return C.get("PUERTA", "").rstrip("/")
+
+
+def llave_puerta():
+    return leer("/etc/cerebro/puerta-llave") or "cerebro"
+
+
+def bucle_cerebro():
+    while True:
+        ok, modelo = False, None
+        if puerta():
+            try:
+                req = urllib.request.Request(puerta() + "/models", headers={"Authorization": f"Bearer {llave_puerta()}"})
+                datos = json.load(urllib.request.urlopen(req, timeout=1.5))
+                ids = [m.get("id") for m in datos.get("data", []) if m.get("id")]
+                ok = True
+                modelo = C.get("CEREBRO_MODELO") or (ids[0] if ids else None)
+            except Exception:
+                ok = False
+        E.update(cerebro_en_linea=ok and bool(modelo), cerebro_modelo=modelo)
+        time.sleep(30)
+
+
+# ------------------------------------------------------------------ enrutador
+PESADO = re.compile(r"(c[oó]digo (largo|completo)|programa completo|script completo|refactori[zc]|todo el repositorio|"
+                    r"cientos de p[aá]ginas|imagen(es)? (grande|en alta)|lote de|todas las fotos)", re.I)
+PROFUNDO_RE = re.compile(r"(a fondo|razona|revisa todo|pi[eé]nsalo bien|piensa bien|paso a paso|en detalle|"
+                         r"anali[zs]a|profund)", re.I)
+CLAUDE_RE = re.compile(r"\b(us[ae] (a )?claude|preg[uú]ntale a claude|con claude|en la nube)\b", re.I)
+
+
+def texto_de(m):
+    c = m.get("content")
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return " ".join(p.get("text", "") for p in c if isinstance(p, dict))
+    return ""
+
+
+def decidir(datos):
+    mensajes = datos.get("messages") or []
+    ultimo = next((texto_de(m) for m in reversed(mensajes) if m.get("role") == "user"), "")
+    tokens = sum(len(texto_de(m)) for m in mensajes) // 4
+    pedido = ALIAS.get(str(datos.get("model", "auto")).lower(), "rapido")
+    privado = bool(datos.get("privado")) or E["privado"]
+    if privado:
+        if pedido in ("profundo",) or PROFUNDO_RE.search(ultimo) or tokens > int(C["TOKENS_PESADO"]):
+            return "profundo"
+        return "rapido"
+    if pedido in ("rapido", "profundo", "claude"):
+        return pedido
+    if pedido == "cerebro":
+        return "cerebro" if E["cerebro_en_linea"] else "profundo"
+    if CLAUDE_RE.search(ultimo):
+        return "claude"
+    if tokens > int(C["TOKENS_PESADO"]) or PESADO.search(ultimo):
+        return "cerebro" if E["cerebro_en_linea"] else "profundo"
+    if PROFUNDO_RE.search(ultimo):
+        return "profundo"
+    return "rapido"
+
+
+NOMBRE_RUTA = {"rapido": "legion", "profundo": "profundo", "cerebro": "cerebro", "claude": "claude"}
+PRIORIDAD = {"voz": 0, "chat": 1, "lote": 2}
+
+
+class Web(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def json(self, cod, obj, extra=()):
+        b = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(cod)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in extra:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(b)
+
+    def cuerpo(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            return json.loads(self.rfile.read(n) or b"{}") if n else {}
+        except ValueError:
+            return {}
+
+    # --- lecturas
+    def do_GET(self):
+        p = urllib.parse.urlsplit(self.path).path
+        if p in ("/v1/models", "/models"):
+            locales = []
+            try:
+                locales = [m["name"] for m in ollama("GET", "/api/tags", t=4)[1].get("models", [])]
+            except Exception:
+                pass
+            ids = ["auto", "rapido", "profundo"] + (["cerebro"] if E["cerebro_en_linea"] else []) + locales
+            return self.json(200, {"object": "list", "data": [{"id": i, "object": "model", "owned_by": "legion"} for i in ids]})
+        if p == "/estado":
+            return self.json(200, estado())
+        if p == "/medidas":
+            return self.json(200, json_de(MEDIDAS, {}) or {})
+        if p == "/red":
+            return self.json(200, red())
+        if p == "/salud":
+            return self.json(200, {"ok": True})
+        self.json(404, {"error": "no existe"})
+
+    # --- acciones
+    def do_POST(self):
+        p = urllib.parse.urlsplit(self.path).path
+        if p in ("/v1/chat/completions", "/chat/completions"):
+            return self.chat(self.cuerpo())
+        d = self.cuerpo()
+        if p == "/perfil":
+            if d.get("perfil") not in PERFILES + ["auto"]:
+                return self.json(400, {"error": "perfil: auto, silencio, equilibrado o turbo"})
+            E["perfil"] = d["perfil"]
+            guardar_prefs()
+            return self.json(200, estado())
+        if p == "/privado":
+            E["privado"] = bool(d.get("privado"))
+            guardar_prefs()
+            return self.json(200, estado())
+        if p == "/modelo":
+            if d.get("cargar") == "profundo":
+                if E["bateria_baja"]:
+                    return self.json(409, {"error": "Batería baja: solo el modelo rápido."})
+                COLA.entrar(1)
+                try:
+                    preparar("profundo")
+                    ok = fijar(PROFUNDO, "5m")
+                finally:
+                    COLA.salir()
+                return self.json(200 if ok else 500, estado())
+            if d.get("descargar") == "profundo":
+                fijar(PROFUNDO, 0)
+                fijar(RAPIDO, -1)
+                return self.json(200, estado())
+            return self.json(400, {"error": "usa {\"cargar\":\"profundo\"} o {\"descargar\":\"profundo\"}"})
+        if p == "/medir":
+            subprocess.run(["systemctl", "start", "--no-block", "cerebro-medir.service"])
+            return self.json(202, {"ok": True, "mensaje": "Midiendo; tarda unos minutos."})
+        if p == "/imagenes":
+            E["imagenes"] = bool(d.get("activo"))
+            E["imagenes_desde"] = time.time()
+            if E["imagenes"]:
+                COLA.entrar(2)
+                try:
+                    for m in cargados():
+                        fijar(m, 0)
+                finally:
+                    COLA.salir()
+            return self.json(200, {"ok": True})
+        if p == "/wikipedia/actualizar":
+            subprocess.run(["systemctl", "start", "--no-block", "cerebro-wikipedia.service"])
+            return self.json(202, {"ok": True})
+        self.json(404, {"error": "no existe"})
+
+    # --- chat compatible con OpenAI
+    def chat(self, datos):
+        ruta = decidir(datos)
+        prio = PRIORIDAD.get(str(datos.pop("prioridad", "") or self.headers.get("X-Legion-Prioridad", "chat")), 1)
+        datos.pop("privado", None)
+        E["ultima_ruta"] = NOMBRE_RUTA[ruta]
+        if ruta == "claude":
+            return self.respuesta_fija(datos, "claude",
+                                       "Esto le toca a Claude. Ábrelo desde la portada (mosaico Claude, https://claude.ai/). "
+                                       "En esta versión no mando nada a la nube por mi cuenta.")
+        if ruta == "cerebro":
+            datos_c = dict(datos, model=E["cerebro_modelo"])
+            if self.pasar(puerta(), "/chat/completions", datos_c, "cerebro", {"Authorization": f"Bearer {llave_puerta()}"}):
+                return
+            ruta = "profundo"  # el Cerebro no respondió: lo hago aquí
+            E["ultima_ruta"] = "profundo"
+        COLA.entrar(prio)
+        try:
+            ruta = preparar(ruta)
+            E["ultima_ruta"] = NOMBRE_RUTA[ruta]
+            datos["model"] = MODELO_DE[ruta]
+            if ruta == "rapido":
+                # Gemma 4 piensa antes de contestar; el rápido contesta directo (la voz necesita la primera palabra ya)
+                datos.setdefault("reasoning_effort", "none")
+            self.pasar("http://%s:%d/v1" % OLLAMA, "/chat/completions", datos, ruta)
+        finally:
+            COLA.salir()
+            if ruta == "rapido":
+                threading.Thread(target=fijar, args=(RAPIDO, -1), daemon=True).start()
+
+    def respuesta_fija(self, datos, ruta, texto):
+        nombre = NOMBRE_RUTA[ruta]
+        base = {"id": f"legion-{int(time.time() * 1000)}", "created": int(time.time()), "model": nombre}
+        if not datos.get("stream"):
+            return self.json(200, dict(base, object="chat.completion", legion_ruta=nombre,
+                                       choices=[{"index": 0, "finish_reason": "stop",
+                                                 "message": {"role": "assistant", "content": texto}}]),
+                             [("X-Legion-Ruta", nombre)])
+        self.empezar_sse(nombre)
+        self.sse(dict(base, object="chat.completion.chunk",
+                      choices=[{"index": 0, "delta": {"role": "assistant", "content": texto}, "finish_reason": None}]))
+        self.sse(dict(base, object="chat.completion.chunk", legion_ruta=nombre,
+                      choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}]))
+        self.trozo(b"data: [DONE]\n\n")
+        self.trozo(b"")
+
+    def empezar_sse(self, nombre):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Legion-Ruta", nombre)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+
+    def trozo(self, b):
+        self.wfile.write(f"{len(b):x}\r\n".encode() + b + b"\r\n")
+        self.wfile.flush()
+
+    def sse(self, obj):
+        self.trozo(b"data: " + json.dumps(obj, ensure_ascii=False).encode() + b"\n\n")
+
+    def pasar(self, base, ruta_api, datos, ruta, cabeceras=None):
+        """Reenvía al motor (Ollama o el Cerebro) y devuelve su respuesta tal cual, con la ruta añadida.
+        Devuelve False solo si el motor no contestó antes de empezar a enviar (para probar otra ruta)."""
+        nombre = NOMBRE_RUTA[ruta]
+        u = urllib.parse.urlsplit(base + ruta_api)
+        stream = bool(datos.get("stream"))
+        if stream:
+            datos.setdefault("stream_options", {"include_usage": True})
+        Con = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+        try:
+            con = Con(u.hostname, u.port or (443 if u.scheme == "https" else 80), timeout=600)
+            con.request("POST", u.path, body=json.dumps(datos), headers=dict({"Content-Type": "application/json"},
+                                                                              **(cabeceras or {})))
+            r = con.getresponse()
+        except Exception as ex:
+            log(f"{nombre}: sin respuesta ({ex})")
+            if ruta == "cerebro":
+                return False
+            self.json(502, {"error": {"message": f"El modelo no respondió: {ex}"}}, [("X-Legion-Ruta", nombre)])
+            return True
+        if r.status >= 400 and ruta == "cerebro":
+            log(f"cerebro: HTTP {r.status}")
+            return False
+        if not stream or r.status >= 400:
+            cuerpo = r.read()
+            try:
+                d = json.loads(cuerpo)
+                d["legion_ruta"] = nombre
+                self.medir(ruta, (d.get("usage") or {}).get("completion_tokens"), None)
+                return self.json(r.status, d, [("X-Legion-Ruta", nombre)]) or True
+            except ValueError:
+                return self.json(r.status, {"error": cuerpo.decode(errors="replace")[:500]}) or True
+        self.empezar_sse(nombre)
+        t0, t_primero, fichas, ultimo_id, vel = time.time(), None, None, None, None
+        try:
+            for linea in r:
+                s = linea.strip()
+                if not s:
+                    continue
+                if s == b"data: [DONE]":
+                    break
+                if s.startswith(b"data: "):
+                    try:
+                        d = json.loads(s[6:])
+                        ultimo_id = d.get("id", ultimo_id)
+                        if t_primero is None and any((c.get("delta") or {}).get("content") or (c.get("delta") or {}).get("reasoning")
+                                                     for c in d.get("choices") or []):
+                            t_primero = time.time()
+                        if d.get("usage"):
+                            fichas = d["usage"].get("completion_tokens")
+                        if (d.get("timings") or {}).get("predicted_per_second"):
+                            vel = d["timings"]["predicted_per_second"]
+                    except ValueError:
+                        pass
+                self.trozo(s + b"\n\n")
+            self.sse({"id": ultimo_id or "legion", "object": "chat.completion.chunk", "created": int(time.time()),
+                      "model": datos.get("model"), "choices": [], "legion_ruta": nombre})
+            self.trozo(b"data: [DONE]\n\n")
+            self.trozo(b"")
+        except (BrokenPipeError, ConnectionResetError):
+            log(f"{nombre}: el cliente cerró la conexión")
+        finally:
+            con.close()
+        if vel and ruta in ("rapido", "profundo"):
+            E["tok_s"][ruta] = round(vel, 1)
+            escribir("/run/cerebro/tps", E["tok_s"][ruta])
+        else:
+            self.medir(ruta, fichas, (time.time() - (t_primero or t0)) if t_primero else None)
+        return True
+
+    @staticmethod
+    def medir(ruta, fichas, segundos):
+        if ruta in ("rapido", "profundo") and fichas and segundos and segundos > 0.2 and fichas > 5:
+            E["tok_s"][ruta] = round(fichas / segundos, 1)
+            escribir("/run/cerebro/tps", E["tok_s"][ruta])
+
+
+# ------------------------------------------------------------------ estado y red
+def estado():
+    total, libre = meminfo()
+    kiwix = json_de(KIWIX_ESTADO, {}) or {}
+    med = json_de(MEDIDAS, {}) or {}
+    return {
+        "modelo_cargado": cargados(), "rapido": RAPIDO, "profundo": PROFUNDO,
+        "mem_total_gb": total, "mem_libre_gb": libre,
+        "bateria": E["bateria"], "cargando": E["cargando"], "bateria_baja": E["bateria_baja"],
+        "temp_c": E["temp_c"], "caliente": E["caliente"], "vatios": E["vatios"],
+        "perfil": E["perfil"], "perfil_activo": E["perfil_activo"], "metodo_energia": E["metodo_energia"],
+        "limite_carga": E["limite_carga"],
+        "cerebro_en_linea": E["cerebro_en_linea"], "cerebro_modelo": E["cerebro_modelo"],
+        "privado": E["privado"], "tok_s": E["tok_s"], "cola": COLA.largo(), "ultima_ruta": E["ultima_ruta"],
+        "imagenes": E["imagenes"], "medidas_fecha": med.get("fecha"), "wikipedia": kiwix,
+    }
+
+
+def nm(*args):
+    try:
+        return subprocess.run(["nmcli", "-t", *args], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def red():
+    entrada = None
+    for linea in nm("-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi").splitlines():
+        partes = linea.split(":")
+        if partes[0] == "yes":
+            entrada = {"ssid": partes[1], "senal": partes[2] if len(partes) > 2 else None}
+    modo = leer("/run/cerebro/red")
+    equipos = []
+    nombres = {}
+    for f in glob.glob("/var/lib/NetworkManager/dnsmasq-*.leases"):
+        for linea in leer(f).splitlines():
+            c = linea.split()
+            if len(c) >= 4:
+                nombres[c[1].lower()] = c[3] if c[3] != "*" else c[2]
+    for i in glob.glob("/sys/class/net/wl*"):
+        dev = os.path.basename(i)
+        try:
+            out = subprocess.run(["iw", "dev", dev, "station", "dump"], capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        for mac in re.findall(r"^Station ([0-9a-f:]{17})", out, re.M):
+            equipos.append({"mac": mac, "nombre": nombres.get(mac, "Equipo")})
+    return {"entrada": None if modo == "wifi-propia" else entrada, "wifi_propia": modo == "wifi-propia",
+            "modo": modo, "equipos": equipos}
+
+
+if __name__ == "__main__":
+    try:
+        os.makedirs("/run/cerebro", exist_ok=True)
+    except OSError:
+        pass
+    for f in (bucle_energia, bucle_cerebro, vigilante_memoria):
+        threading.Thread(target=f, daemon=True).start()
+    log(f"Núcleo en 127.0.0.1:{PUERTO} · rápido {RAPIDO} · profundo {PROFUNDO} · puerta {puerta() or 'sin Cerebro'}")
+    ThreadingHTTPServer((os.environ.get("ESCUCHA", "127.0.0.1"), PUERTO), Web).serve_forever()

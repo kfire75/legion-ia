@@ -1,0 +1,10 @@
+[Unit]
+Description=Cerebro IA: buscar Wikipedia nueva una vez al mes
+
+[Timer]
+OnCalendar=monthly
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

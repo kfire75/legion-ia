@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Pantalla de bienvenida de Cerebro IA en la TV: dirección de la IA, QR y Wi-Fi propia.
+
+Dibuja directamente en el framebuffer (/dev/fb0) y se actualiza cuando cambia el estado.
+Prueba en otro equipo: cerebro-pantalla --png salida.png
+Estado: /var/lib/cerebro/fase.json (fases del primer arranque) y /run/cerebro/ (dirección de la IA y red).
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+from urllib.parse import urlsplit
+from urllib.request import urlopen
+
+import qrcode
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+RUN = "/run/cerebro"
+FUENTE = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+FUENTE_B = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+AZUL = (95, 180, 255)
+TEXTO = (242, 244, 248)
+SUAVE = (167, 176, 195)
+
+
+
+
+def persona_nombre():
+    try:
+        return json.load(open("/etc/cerebro/persona.json")).get("nombre", "")[:24]
+    except Exception:
+        return ""
+
+def wifi_propia():
+    try:
+        for linea in open("/etc/cerebro/nodo.conf"):
+            if linea.strip().startswith("WIFI_PROPIA="):
+                return linea.split("=", 1)[1].split("#")[0].strip().strip('"') or "Legion-IA"
+    except OSError:
+        pass
+    return "Legion-IA"
+
+def leer(nombre, defecto=""):
+    try:
+        with open(os.path.join(RUN, nombre)) as f:
+            return f.read().strip()
+    except OSError:
+        return defecto
+
+
+def nombre_tailscale():
+    try:
+        out = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=5).stdout
+        return json.loads(out)["Self"]["DNSName"].rstrip(".")
+    except Exception:
+        return ""
+
+
+def ip_local():
+    try:
+        out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=5).stdout.split()
+        return next((ip for ip in out if not ip.startswith(("100.", "10.42.", "172.", "fd"))), "")
+    except Exception:
+        return ""
+
+
+def leer_var(nombre):
+    try:
+        with open(os.path.join("/var/lib/cerebro", nombre)) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def texto_estado():
+    try:
+        with open("/var/lib/cerebro/fase.json") as f:
+            fase = json.load(f)
+    except (OSError, ValueError):
+        return "Arrancando…"
+    if fase.get("fase") == "listo":
+        return fase.get("detalle") or "Listo"
+    nombres = {"red": "Wi-Fi", "base": "sistema", "nombre": "nombre", "wifi": "Wi-Fi", "tailscale": "Tailscale",
+               "cortafuegos": "cortafuegos", "ollama": "modelos de IA", "dsh": "DeepSeek Harness",
+               "servir": "web de la IA", "energia": "perfiles de energía", "wikipedia": "Wikipedia offline",
+               "medir": "midiendo los modelos", "imagenes": "generador de imágenes", "claude": "Claude Code",
+               "refind": "menú de arranque", "panel": "registro en el Cerebro"}
+    return f"Preparando ({nombres.get(fase.get('fase'), fase.get('fase'))}): {fase.get('detalle', '')}"
+
+
+DIAS = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+MESES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre",
+         "noviembre", "diciembre"]
+CIAN, VIOLETA, VERDE, MAGENTA = (77, 227, 255), (139, 92, 255), (62, 230, 160), (255, 79, 154)
+
+
+def nucleo():
+    try:
+        with urlopen("http://127.0.0.1:4020/estado", timeout=2) as r:
+            return json.load(r)
+    except Exception:
+        return {}
+
+
+def estado_actual():
+    clave_portada = ""
+    try:
+        clave_portada = open("/etc/cerebro/portada-clave").read().strip()
+    except OSError:
+        pass
+    red = leer("red")
+    lista = texto_estado().startswith(("Cerebro IA listo", "Listo"))
+    ts = nombre_tailscale()
+    if red == "wifi-propia":
+        base = "http://10.42.0.1/"
+    elif ts:
+        base = f"https://{ts}/"
+    else:
+        ip = ip_local()
+        base = f"http://{ip}/" if ip else ""
+    n = nucleo()
+    cargado = n.get("modelo_cargado") or []
+    if n.get("profundo") in cargado:
+        modelo = "Gemma 4 12B"
+    elif n.get("rapido") in cargado:
+        modelo = "Gemma 4 E4B"
+    else:
+        modelo = "—"
+    ahora = time.localtime()
+    return {
+        "base": base,
+        "qr": base + (f"?k={clave_portada}" if clave_portada and base else ""),
+        "configurar_wifi": red == "wifi-propia" and not lista,
+        "red": red,
+        "estado": texto_estado(),
+        "lista": lista,
+        "unir_ts": leer_var("tailscale-url"),
+        "clave": open("/etc/cerebro/wifi-propia").read().strip() if os.path.exists("/etc/cerebro/wifi-propia") else "",
+        "hora": time.strftime("%H:%M", ahora),
+        "fecha": f"{DIAS[ahora.tm_wday]} {ahora.tm_mday} de {MESES[ahora.tm_mon - 1]}",
+        "modelo": modelo,
+        "temp": n.get("temp_c"),
+        "cerebro": n.get("cerebro_en_linea"),
+        "libre": n.get("mem_libre_gb"),
+        "perfil": n.get("perfil_activo"),
+        "privado": n.get("privado"),
+        "aviso": leer("wifi-aviso"),
+    }
+
+
+def qr_img(datos, lado):
+    q = qrcode.QRCode(border=1, box_size=10, error_correction=qrcode.constants.ERROR_CORRECT_M)
+    q.add_data(datos)
+    q.make(fit=True)
+    return q.make_image(fill_color=(10, 13, 24), back_color="white").convert("RGB").resize((lado, lado), Image.NEAREST)
+
+
+def tarjeta_qr(img, datos, x, y, lado, k):
+    """QR sobre una tarjeta blanca redondeada, como en la maqueta."""
+    pad = int(22 * k)
+    capa = Image.new("L", img.size, 0)
+    ImageDraw.Draw(capa).rounded_rectangle([x, y, x + lado + 2 * pad, y + lado + 2 * pad], radius=int(30 * k), fill=255)
+    img.paste((255, 255, 255), (0, 0) + img.size, capa)
+    img.paste(qr_img(datos, lado), (x + pad, y + pad))
+    return lado + 2 * pad
+
+
+def orbe(img, cx, cy, r):
+    """Núcleo brillante: halo cian/violeta y esfera con degradado."""
+    halo = Image.new("RGB", img.size, (0, 0, 0))
+    ImageDraw.Draw(halo).ellipse([cx - r * 2.2, cy - r * 2.2, cx + r * 2.2, cy + r * 2.2], fill=(40, 90, 140))
+    halo = halo.filter(ImageFilter.GaussianBlur(r))
+    img.paste(Image.composite(halo, img, halo.convert("L").point(lambda v: min(255, v * 2))), (0, 0))
+    esfera = Image.new("RGB", (2 * r, 2 * r))
+    d = ImageDraw.Draw(esfera)
+    for i in range(r, 0, -1):
+        t = i / r
+        if t > 0.75:
+            col = (int(42 + 97 * (1 - (t - .75) * 4)), int(26 + 66 * (1 - (t - .75) * 4)), int(106 + 149 * (1 - (t - .75) * 4)))
+        elif t > 0.3:
+            u = (t - .3) / .45
+            col = tuple(int(a + (b - a) * u) for a, b in zip(CIAN, VIOLETA))
+        else:
+            u = t / .3
+            col = tuple(int(255 + (c - 255) * u) for c in CIAN)
+        ox, oy = int(-r * .3 * (1 - t)), int(-r * .36 * (1 - t))
+        d.ellipse([r - i + ox, r - i + oy, r + i + ox, r + i + oy], fill=col)
+    mask = Image.new("L", (2 * r, 2 * r), 0)
+    ImageDraw.Draw(mask).ellipse([0, 0, 2 * r - 1, 2 * r - 1], fill=255)
+    img.paste(esfera, (cx - r, cy - r), mask)
+
+
+def dibujar(e, ancho=1920, alto=1080):
+    k = ancho / 1920
+    f = lambda tam, negrita=False: ImageFont.truetype(FUENTE_B if negrita else FUENTE, int(tam * k))
+    X = lambda v: int(v * k)
+    fondo = Image.new("RGB", (ancho, alto), (7, 10, 20))
+    b = ImageDraw.Draw(fondo)
+    b.ellipse([X(-300), X(-300), X(1100), X(800)], fill=(27, 40, 96))
+    b.ellipse([X(1100), X(500), X(2300), X(1400)], fill=(44, 21, 85))
+    img = fondo.filter(ImageFilter.GaussianBlur(X(200)))
+    d = ImageDraw.Draw(img)
+    orbe(img, X(1800), X(105), X(42))
+    d = ImageDraw.Draw(img)
+
+    # izquierda: hora, fecha, mensaje y estado
+    x0 = X(110)
+    d.text((x0, X(70)), e.get("hora", ""), font=f(230, True), fill=TEXTO)
+    sub = e.get("fecha", "") + ("   ·   modo privado" if e.get("privado") else "")
+    d.text((x0 + X(8), X(330)), sub, font=f(40), fill=SUAVE)
+
+    qr_datos, titulo, lineas = None, "", []
+    if e.get("configurar_wifi"):
+        nom = persona_nombre()
+        titulo = f"Hola, {nom}" if nom else "Bienvenido a tu Legion IA"
+        lineas = [f"1. Conecta el celular a la Wi‑Fi «{wifi_propia()}» (código de arriba).",
+                  "2. Escanea el de abajo: dinos tu nombre, elige tu Wi‑Fi y su clave."]
+    elif e.get("base") and e.get("qr"):
+        nom = persona_nombre()
+        titulo = f"Hola, {nom}: escanea y entra" if nom else "Para usar la IA, conéctate"
+        lineas = ["Escanea el código con el celular.", e["base"].rstrip("/")]
+        if e.get("red") not in ("wifi-propia",) and e["base"].startswith("http://"):
+            lineas.append("Fuera de casa: abre la app de Tailscale en el celular.")
+        qr_datos = e["qr"]
+    elif e.get("unir_ts"):
+        titulo = "Une la Legion a tu Tailscale"
+        lineas = ["Escanea el código y aprueba el equipo."]
+        qr_datos = e["unir_ts"]
+    else:
+        titulo = "Preparando la IA…"
+        lineas = [e.get("estado", "")]
+    d.text((x0, X(470)), titulo, font=f(64, True), fill=TEXTO)
+    y = X(560)
+    for i, l in enumerate(lineas):
+        color = CIAN if l.startswith(("http", "https")) else SUAVE
+        d.text((x0, y), l, font=f(36, color == CIAN), fill=color)
+        y += X(54)
+
+    # fila de estado (como la maqueta)
+    if e.get("lista"):
+        datos = [(e.get("modelo") or "—", "cargado"), (f"{e['temp']} °C" if e.get("temp") is not None else "—", "temp."),
+                 ("Cerebro" if e.get("cerebro") else "Sin Cerebro", "en línea" if e.get("cerebro") else "solo local"),
+                 (f"{e['libre']:.1f} GB".replace(".", ",") if e.get("libre") is not None else "—", "libres")]
+        x = x0
+        for valor, etq in datos:
+            d.text((x, X(860)), valor, font=f(44, True), fill=TEXTO)
+            d.text((x, X(915)), etq, font=f(30), fill=SUAVE)
+            x += max(X(250), int(d.textlength(valor, font=f(44, True))) + X(70))
+    d.text((x0, X(1000)), e.get("estado", "") + (f"   ·   {e['aviso']}" if e.get("aviso") else ""), font=f(26), fill=SUAVE)
+
+    # derecha: código(s) QR
+    if e.get("configurar_wifi"):
+        lado = X(300)
+        cx = X(1340)
+        if e.get("clave"):
+            ssid = wifi_propia()
+            tarjeta_qr(img, f"WIFI:T:WPA;S:{ssid};P:{e['clave']};;", cx, X(150), lado, k)
+            d.text((cx, X(510)), f"Wi‑Fi {ssid} · clave {e['clave']}", font=f(28), fill=SUAVE)
+        tarjeta_qr(img, "http://10.42.0.1:8080/", cx, X(580), lado, k)
+        d.text((cx, X(940)), "http://10.42.0.1:8080", font=f(28, True), fill=CIAN)
+    elif qr_datos:
+        lado = X(520)
+        cx, cy = X(1230), X(190)
+        tam = tarjeta_qr(img, qr_datos, cx, cy, lado, k)
+        pie = "Wi‑Fi Legion‑IA · http://10.42.0.1" if e.get("red") == "wifi-propia" else "Código de conexión"
+        w = d.textlength(pie, font=f(30))
+        d.text((cx + (tam - w) / 2, cy + tam + X(24)), pie, font=f(30), fill=SUAVE)
+        if e.get("clave"):
+            c = f"Wi‑Fi propia «Legion‑IA» · clave {e['clave']}"
+            w = d.textlength(c, font=f(26))
+            d.text((cx + (tam - w) / 2, cy + tam + X(70)), c, font=f(26), fill=SUAVE)
+    return img
+
+
+def tam_fb():
+    with open("/sys/class/graphics/fb0/virtual_size") as fh:
+        w, h = (int(x) for x in fh.read().strip().split(","))
+    with open("/sys/class/graphics/fb0/stride") as fh:
+        stride = int(fh.read().strip())
+    with open("/sys/class/graphics/fb0/bits_per_pixel") as fh:
+        bpp = int(fh.read().strip())
+    return w, h, stride, bpp
+
+
+def a_fb(img):
+    w, h, stride, bpp = tam_fb()
+    img = img.resize((w, h)) if img.size != (w, h) else img
+    if bpp == 32:
+        datos = img.convert("RGBA").tobytes("raw", "BGRA")
+        fila = w * 4
+    else:  # 16 bits RGB565
+        datos = img.convert("RGB").tobytes("raw", "BGR;16")
+        fila = w * 2
+    with open("/dev/fb0", "r+b") as fb:
+        for y in range(h):
+            fb.seek(y * stride)
+            fb.write(datos[y * fila:(y + 1) * fila])
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--png":
+        prueba = {"base": "https://legion-ia.ejemplo.ts.net/", "qr": "https://legion-ia.ejemplo.ts.net/?k=abc",
+                  "red": "con-internet", "estado": "Cerebro IA listo", "clave": "ejemplo1234", "unir_ts": "",
+                  "lista": True, "hora": "21:47", "fecha": "lunes 7 de diciembre", "modelo": "Gemma 4 E4B",
+                  "temp": 61, "cerebro": True, "libre": 8.1}
+        if len(sys.argv) == 3 and "wifi" in sys.argv[2]:
+            prueba.update(base="", qr="", red="wifi-propia", configurar_wifi=True, estado="Preparando (Wi-Fi): esperando internet")
+        dibujar(prueba).save(sys.argv[2])
+        return
+    # Sin cursor parpadeando ni texto de consola encima
+    try:
+        with open("/sys/class/graphics/fbcon/cursor_blink", "w") as fh:
+            fh.write("0")
+    except OSError:
+        pass
+    anterior = None
+    while True:
+        e = estado_actual()
+        if e != anterior:
+            try:
+                w, h, _, _ = tam_fb()
+                a_fb(dibujar(e, w, h))
+                anterior = e
+            except OSError as err:
+                print("framebuffer:", err, file=sys.stderr)
+        time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()

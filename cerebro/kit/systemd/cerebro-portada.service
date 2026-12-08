@@ -1,0 +1,12 @@
+[Unit]
+Description=Cerebro IA: portada de la Legion (puerto 80; https://<tailscale>/)
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/cerebro/bin/cerebro-portada
+Restart=always
+OOMScoreAdjust=-900
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

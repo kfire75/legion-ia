@@ -1,0 +1,11 @@
+[Unit]
+Description=Cerebro: vigía del nodo (energía mínima en reposo, estado y página :4010)
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/cerebro/bin/cerebro-vigia
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

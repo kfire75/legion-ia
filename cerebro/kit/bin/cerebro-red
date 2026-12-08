@@ -1,0 +1,127 @@
+#!/bin/bash
+# Red del nodo: IP fija en la red local, Wake-on-LAN y cortafuegos.
+# En la Legion (Cerebro IA) solo se usa «cortafuegos»: la red es Wi-Fi por DHCP (ver cerebro-fases).
+#   cerebro-red elegir       al primer arranque: toma la red del DHCP y fija una IP libre del rango (.240-.249)
+#   cerebro-red guardia      cada 2 min: si la puerta de enlace no responde 10 min, vuelve a DHCP y elige otra vez
+#   cerebro-red cortafuegos  solo red local + Tailscale pueden entrar
+. /opt/cerebro/lib.sh
+NETPLAN=/etc/netplan/60-cerebro.yaml
+RED="$VAR/red.json"
+
+ruta_por_defecto() { ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++){if($i=="via")g=$(i+1);if($i=="dev")d=$(i+1)}} END{if(d)print d" "g}'; }
+
+esperar_red() { local i; for i in $(seq 1 90); do [ -n "$(ruta_por_defecto)" ] && return 0; sleep 2; done; return 1; }
+
+modo_dhcp() {
+  log "red: paso a DHCP"
+  cat > "$NETPLAN" <<EOF
+network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    cables:
+      match: {name: "en*"}
+      dhcp4: true
+      optional: true
+      wakeonlan: true
+EOF
+  chmod 600 "$NETPLAN"
+  for f in /etc/netplan/*.yaml; do [ "$f" != "$NETPLAN" ] && mv -f "$f" "$f.antes-cerebro"; done
+  netplan apply; sleep 5; esperar_red
+}
+
+elegir() {
+  # si ya hay IP fija y la puerta de enlace responde, no se toca nada
+  if [ -f "$RED" ] && grep -q '"modo": "fija"' "$RED"; then
+    local gw; gw=$(python3 -c "import json;print(json.load(open('$RED'))['gateway'])")
+    local j; for j in $(seq 1 10); do ping -c 1 -W 2 "$gw" >/dev/null 2>&1 && { log "red: IP fija ya activa"; return 0; }; sleep 2; done
+  fi
+  esperar_red || modo_dhcp || { log "red: sin red todavía"; return 1; }
+  read -r dev gw <<<"$(ruta_por_defecto)"
+  local cidr actual prefijo mac dns
+  cidr=$(ip -4 -o addr show dev "$dev" | awk '{print $4}' | head -1)
+  actual=${cidr%/*}; prefijo=${cidr#*/}
+  mac=$(cat "/sys/class/net/$dev/address")
+  dns=$(resolvectl dns "$dev" 2>/dev/null | sed 's/^.*://' | tr ' ' '\n' | grep -E '^[0-9.]+$' | head -2 | paste -sd, -)
+  [ -z "$dns" ] && dns="$gw"
+  local base elegida=""
+  base=$(echo "$actual" | cut -d. -f1-3)
+  if [ "$prefijo" -lt 24 ] || [ "$prefijo" -gt 30 ]; then prefijo=24; fi
+  for n in $(seq "${IP_FIJA_DESDE:-240}" "${IP_FIJA_HASTA:-249}"); do
+    local c="$base.$n"
+    [ "$c" = "$gw" ] && continue
+    if [ "$c" = "$actual" ] || arping -D -q -c 2 -w 3 -I "$dev" "$c" >/dev/null 2>&1; then elegida="$c"; break; fi
+  done
+  if [ -z "$elegida" ]; then log "red: no hay IP libre en el rango; me quedo con DHCP ($actual)"; elegida=""; fi
+  local red_lan
+  red_lan=$(python3 -c "import ipaddress;print(ipaddress.ip_network('$actual/$prefijo',strict=False))")
+  if [ -n "$elegida" ]; then
+    cat > "$NETPLAN" <<EOF
+# IP fija del nodo del Cerebro (elegida al primer arranque; ver /var/lib/cerebro/red.json)
+network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    cerebro-lan:
+      match: {macaddress: "$mac"}
+      dhcp4: false
+      addresses: [$elegida/$prefijo]
+      routes:
+        - {to: default, via: $gw}
+      nameservers: {addresses: [$dns, 1.1.1.1, 8.8.8.8]}
+      wakeonlan: true
+EOF
+    chmod 600 "$NETPLAN"
+    for f in /etc/netplan/*.yaml; do [ "$f" != "$NETPLAN" ] && mv -f "$f" "$f.antes-cerebro"; done
+    netplan apply; sleep 3
+    # algunas tarjetas (Intel I219/e1000e) tardan hasta ~20 s en volver a levantar el enlace tras netplan apply
+    local ok="" i
+    for i in $(seq 1 20); do ping -c 1 -W 2 "$gw" >/dev/null 2>&1 && { ok=1; break; }; sleep 1; done
+    if [ -z "$ok" ]; then
+      log "red: con $elegida no llego a $gw; vuelvo a DHCP"
+      modo_dhcp; elegida=""
+    fi
+  fi
+  ethtool -s "$dev" wol g 2>/dev/null || true
+  python3 - "$RED" "$dev" "$mac" "${elegida:-$actual}" "$prefijo" "$gw" "$dns" "$red_lan" "${elegida:+fija}" <<'PY'
+import json, sys, time
+r, dev, mac, ip, pre, gw, dns, lan, modo = sys.argv[1:10]
+json.dump({"interfaz": dev, "mac": mac, "ip": ip, "prefijo": int(pre), "gateway": gw, "dns": dns.split(","),
+           "red": lan, "modo": modo or "dhcp", "desde": time.strftime("%Y-%m-%d %H:%M:%S")}, open(r, "w"), indent=1)
+PY
+  log "red: ${elegida:-$actual} (${elegida:+fija}${elegida:-DHCP}) por $dev, puerta $gw"
+  cortafuegos
+}
+
+guardia() {
+  [ -f "$RED" ] || exit 0
+  local gw f="$VAR/red-fallos"; gw=$(python3 -c "import json;print(json.load(open('$RED'))['gateway'])")
+  if ping -c 2 -W 3 "$gw" >/dev/null 2>&1; then echo 0 > "$f"; exit 0; fi
+  local n; n=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$f"
+  log "red: la puerta de enlace $gw no responde ($n)"
+  if [ "$n" -ge 5 ]; then echo 0 > "$f"; modo_dhcp && rm -f "$RED" && elegir; fi
+}
+
+cortafuegos() {
+  command -v ufw >/dev/null || return 0
+  local lan; lan=$(python3 -c "import json;print(json.load(open('$RED'))['red'])" 2>/dev/null || echo 192.168.0.0/16)
+  ufw --force reset >/dev/null
+  ufw default deny incoming >/dev/null
+  ufw default allow outgoing >/dev/null
+  ufw allow in on tailscale0 >/dev/null
+  ufw allow 41641/udp >/dev/null
+  for p in 22 2222 80 3080 4010 8080 8188 11434; do ufw allow from "$lan" to any port "$p" proto tcp >/dev/null; done
+  # Wi-Fi propia «Legion-IA» (10.42.0.x): el celular necesita DHCP, DNS y la web de la IA
+  ufw allow from 10.42.0.0/24 >/dev/null
+  ufw allow in proto udp to any port 67 >/dev/null
+  ufw --force enable >/dev/null
+  rm -f /etc/ufw/*.rules.[0-9]* 2>/dev/null
+  log "cortafuegos: solo $lan, la Wi-Fi propia y Tailscale"
+}
+
+case "${1:-}" in
+  elegir) elegir ;;
+  guardia) guardia ;;
+  cortafuegos) cortafuegos ;;
+  *) echo "uso: cerebro-red elegir|guardia|cortafuegos"; exit 2 ;;
+esac

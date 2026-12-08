@@ -1,0 +1,10 @@
+[Unit]
+Description=Cerebro IA: medir velocidad y memoria reales de los modelos
+After=ollama.service cerebro-nucleo.service
+Requires=ollama.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/cerebro/bin/cerebro-medir
+TimeoutStartSec=45min
+Nice=5

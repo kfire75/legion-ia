@@ -1,0 +1,366 @@
+#!/bin/bash
+# Primer arranque de Cerebro IA en la Legion Go: instala y configura todo por fases (necesita la Wi-Fi de casa).
+# Basado en el kit del nodo de agentes del mini PC Ryzen. Se puede relanzar cuando sea
+# (systemctl restart cerebro-fases): sigue donde iba y no repite lo hecho.
+# Registro: /var/log/cerebro/fases.log · Estado: /var/lib/cerebro/fase.json · Página: http://<ip>:4010
+. /opt/cerebro/lib.sh
+exec 9>/run/cerebro-fases.lock
+flock -n 9 || { echo "ya está corriendo"; exit 0; }
+
+como_cerebro() { runuser -u cerebro -- env HOME=/home/cerebro "$@"; }
+wifi_iface() { ls /sys/class/net | grep -m1 '^wl'; }
+hay_internet() { curl -fsS --max-time 6 -o /dev/null https://pkgs.tailscale.com; }
+
+fase_red() {
+  # Espera la Wi-Fi de casa (hasta 4 min) y guarda los datos de la red para el cortafuegos y la página.
+  local i
+  for i in $(seq 1 48); do hay_internet && break; sleep 5; done
+  hay_internet || { estado red "esperando internet: elige tu Wi-Fi desde el celular"; return 1; }
+  python3 - <<'PY'
+import ipaddress, json, subprocess, time
+r = subprocess.run(["ip", "-4", "-j", "route", "show", "default"], capture_output=True, text=True).stdout
+ruta = (json.loads(r) or [{}])[0]
+dev, gw = ruta.get("dev", ""), ruta.get("gateway", "")
+a = json.loads(subprocess.run(["ip", "-4", "-j", "addr", "show", "dev", dev], capture_output=True, text=True).stdout or "[]")
+info = (a[0]["addr_info"][0] if a and a[0].get("addr_info") else {})
+ip, pre = info.get("local", ""), info.get("prefixlen", 24)
+red = str(ipaddress.ip_network(f"{ip}/{pre}", strict=False)) if ip else "192.168.0.0/16"
+mac = open(f"/sys/class/net/{dev}/address").read().strip() if dev else ""
+json.dump({"interfaz": dev, "mac": mac, "ip": ip, "prefijo": pre, "gateway": gw, "dns": [], "red": red,
+           "modo": "dhcp", "desde": time.strftime("%Y-%m-%d %H:%M:%S")}, open("/var/lib/cerebro/red.json", "w"), indent=1)
+PY
+}
+
+fase_base() {
+  apt_al_dia || return 1
+  apt_instalar curl jq zstd ufw lm-sensors pciutils rsync git python3-pil python3-qrcode fonts-dejavu-core \
+    network-manager socat mesa-vulkan-drivers vulkan-tools zram-tools earlyoom aria2 kiwix-tools python3-cryptography || return 1
+  # colchón de memoria: 8 GB de zram (zstd) y earlyoom; la portada y el Núcleo llevan OOMScoreAdjust=-900
+  printf 'ALGO=zstd\nSIZE=8192\nPRIORITY=100\n' > /etc/default/zramswap
+  systemctl restart zramswap.service >/dev/null 2>&1 || true
+  echo "EARLYOOM_ARGS=\"-r 3600 -m 4 -s 10 --avoid '^(sshd|systemd|systemd-journal|NetworkManager|tailscaled)\$'\"" > /etc/default/earlyoom
+  systemctl enable earlyoom >/dev/null 2>&1; systemctl restart earlyoom >/dev/null 2>&1
+  sed -i 's/^vm.swappiness.*/vm.swappiness = 80/' /etc/sysctl.d/90-cerebro.conf; sysctl -q vm.swappiness=80
+  # nada que no haga falta en una IA de viaje (menos consumo, más memoria para el modelo)
+  systemctl disable --now ModemManager.service multipathd.service multipathd.socket \
+    snapd.service snapd.socket udisks2.service >/dev/null 2>&1
+  return 0
+}
+
+fase_nombre() {
+  local n="${NOMBRE:-legion-ia}"
+  hostnamectl set-hostname "$n"
+  sed -i "/^127\.0\.1\.1/d" /etc/hosts; echo "127.0.1.1 $n" >> /etc/hosts
+}
+
+fase_tailscale() {
+  if ! command -v tailscale >/dev/null; then
+    reintentar 3 bash -c 'curl -fsSL https://tailscale.com/install.sh | sh' || return 1
+  fi
+  systemctl enable --now tailscaled
+  systemctl enable --now cerebro-tailscale.service
+}
+
+fase_cortafuegos() { /opt/cerebro/bin/cerebro-red cortafuegos; }
+
+fase_ollama() {
+  if ! command -v ollama >/dev/null; then
+    reintentar 3 bash -c 'curl -fsSL https://ollama.com/install.sh | sh' || return 1
+  fi
+  mkdir -p /etc/systemd/system/ollama.service.d
+  cat > /etc/systemd/system/ollama.service.d/cerebro.conf <<'EOF'
+[Service]
+Environment=OLLAMA_MODELS=/var/lib/cerebro/modelos
+Environment=OLLAMA_HOST=0.0.0.0:11434
+Environment=OLLAMA_VULKAN=1
+Environment=OLLAMA_FLASH_ATTENTION=1
+Environment=OLLAMA_KV_CACHE_TYPE=q8_0
+Environment=OLLAMA_CONTEXT_LENGTH=16384
+Environment=OLLAMA_MAX_LOADED_MODELS=2
+Environment=OLLAMA_NUM_PARALLEL=1
+# el Núcleo fija el modelo rápido para siempre; el profundo se va a los 5 minutos sin uso
+Environment=OLLAMA_KEEP_ALIVE=5m
+EOF
+  chown -R ollama:ollama /var/lib/cerebro/modelos
+  systemctl daemon-reload; systemctl enable ollama; systemctl restart ollama
+  local i; for i in $(seq 1 30); do curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1 && break; sleep 2; done
+  log "ollama: $(ollama --version 2>&1 | tail -1) · modelos: $(ollama list 2>/dev/null | awk 'NR>1{print $1}' | paste -sd' ' -)"
+  # USB ligera: el modelo rápido se baja ahora (≈3 GB, reanudable; Ollama verifica cada capa con sha256)
+  if ! ollama list 2>/dev/null | awk 'NR>1{print $1}' | grep -qx "${MODELO_RAPIDO:-gemma4:e4b-it-qat}"; then
+    reintentar 5 /usr/bin/python3 /opt/cerebro/bin/cerebro-bajar modelo "${MODELO_RAPIDO:-gemma4:e4b-it-qat}" || return 1
+  fi
+  # el modelo rápido queda fijo en memoria (lo vigila el Núcleo)
+  curl -fsS http://127.0.0.1:11434/api/generate -d "{\"model\":\"${MODELO_RAPIDO:-gemma4:e4b-it-qat}\",\"keep_alive\":-1}" >/dev/null 2>&1 || true
+  systemctl enable cerebro-nucleo.service >/dev/null 2>&1; systemctl restart cerebro-nucleo.service
+}
+
+fase_dsh() {
+  if ! command -v node >/dev/null || [ "$(node -v | cut -c2- | cut -d. -f1)" -lt 22 ]; then
+    reintentar 3 bash -c 'curl -fsSL https://deb.nodesource.com/setup_22.x | bash -' || return 1
+    apt_instalar nodejs || return 1
+  fi
+  command -v dsh >/dev/null || reintentar 3 npm install -g @deepseek-ai/dsh || return 1
+  # buscador web sin llaves (DuckDuckGo) como servidor MCP: la búsqueda propia de dsh solo funciona con la API de DeepSeek
+  if ! command -v uvx >/dev/null; then
+    reintentar 3 bash -c 'curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin INSTALLER_NO_MODIFY_PATH=1 sh' || return 1
+  fi
+  como_cerebro /usr/local/bin/uvx --quiet duckduckgo-mcp-server --help >/dev/null 2>&1 || true
+  local P=/home/cerebro/.dsh/profiles/web
+  install -d -o cerebro -g cerebro "$P"
+  cat > "$P/cordis.patch.yml" <<'EOF'
+# Cerebro IA: modelos locales de la Legion (Ollama) y buscador web propio.
+- id: llm-pi-ai
+  config:
+    providers:
+      legion:
+        # el Núcleo de la Legion: elige solo entre rápido, profundo y el Cerebro de casa
+        api: openai-completions
+        baseURL: http://127.0.0.1:4020/v1
+        apiKeyEnv: CEREBRO_OLLAMA_KEY
+        models:
+          - id: auto
+            name: Auto · el Núcleo elige
+            contextWindow: 16384
+            maxTokens: 8192
+            input: [text, image]
+          - id: rapido
+            name: Rápido · Gemma 4 E4B
+            contextWindow: 16384
+            maxTokens: 8192
+            input: [text, image]
+          - id: profundo
+            name: Profundo · Gemma 4 12B
+            contextWindow: 16384
+            maxTokens: 8192
+            input: [text, image]
+- insert:
+    - id: buscador-web
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: buscador
+        transport: stdio
+        command: /usr/local/bin/uvx
+        args: [duckduckgo-mcp-server]
+        env: {}
+        cwd: /home/cerebro
+    - id: wikipedia-offline
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: wikipedia
+        transport: stdio
+        command: /usr/local/bin/uv
+        args: [run, --quiet, --script, /opt/cerebro/bin/cerebro-wikipedia-mcp]
+        env: {}
+        cwd: /home/cerebro
+    - id: generador-imagenes
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: imagenes
+        transport: stdio
+        command: /usr/local/bin/uv
+        args: [run, --quiet, --script, /opt/cerebro/bin/cerebro-imagenes-mcp]
+        env: {}
+        cwd: /home/cerebro
+EOF
+  install -d -o cerebro -g cerebro /home/cerebro/proyectos
+  chown -R cerebro:cerebro /home/cerebro/.dsh
+  log "dsh: $(dsh --version 2>&1 | tail -1)"
+}
+
+fase_imagenes() {
+  # ComfyUI con PyTorch ROCm (la 780M se presenta como gfx1100) y SDXL Lightning de 4 pasos (~7 GB).
+  local C=/opt/cerebro/comfyui M=/opt/cerebro/comfyui/models/checkpoints/sdxl_lightning_4step.safetensors
+  apt_instalar python3-venv python3-dev git || return 1
+  install -d -o cerebro -g cerebro "$C"
+  [ -d "$C/.git" ] || reintentar 3 runuser -u cerebro -- git clone -q https://github.com/comfyanonymous/ComfyUI "$C" || return 1
+  [ -x "$C/venv/bin/python" ] || como_cerebro python3 -m venv "$C/venv" || return 1
+  como_cerebro "$C/venv/bin/pip" install -q -U pip wheel || return 1
+  como_cerebro "$C/venv/bin/python" -c "import torch" 2>/dev/null || \
+    reintentar 3 runuser -u cerebro -- env HOME=/home/cerebro "$C/venv/bin/pip" install -q torch torchvision torchaudio \
+      --index-url https://download.pytorch.org/whl/rocm7.14 || return 1
+  como_cerebro "$C/venv/bin/pip" install -q -r "$C/requirements.txt" || return 1
+  if [ ! -s "$M" ] || [ "$(stat -c %s "$M")" -lt 6000000000 ]; then
+    reintentar 3 runuser -u cerebro -- /usr/bin/python3 /opt/cerebro/bin/cerebro-bajar archivo \
+      https://huggingface.co/ByteDance/SDXL-Lightning/resolve/main/sdxl_lightning_4step.safetensors "$M" hf || return 1
+  fi
+  usermod -aG video,render cerebro
+  systemctl enable --now cerebro-comfyui.service
+  local i; for i in $(seq 1 60); do curl -fsS http://127.0.0.1:8188/system_stats >/dev/null 2>&1 && break; sleep 3; done
+  log "imagenes: $(curl -fsS http://127.0.0.1:8188/system_stats 2>/dev/null | jq -r '.devices[0].name // "ComfyUI sin GPU"')"
+  # carga previa del servidor MCP (baja mcp/httpx una vez)
+  como_cerebro /usr/local/bin/uv run --quiet --script /opt/cerebro/bin/cerebro-imagenes-mcp --help >/dev/null 2>&1 </dev/null &
+  return 0
+}
+
+fase_claude() {
+  # Claude Code para el usuario cerebro (el inicio de sesión con la cuenta de Karim lo hace él: «claude» por SSH).
+  command -v /home/cerebro/.local/bin/claude >/dev/null 2>&1 && return 0
+  reintentar 3 runuser -u cerebro -- env HOME=/home/cerebro bash -c 'curl -fsSL https://claude.ai/install.sh | bash' || return 1
+  log "claude: $(runuser -u cerebro -- /home/cerebro/.local/bin/claude --version 2>&1 | tail -1)"
+}
+
+fase_servir() {
+  systemctl enable --now cerebro-dsh.service
+  if tailscale status >/dev/null 2>&1; then
+    tailscale serve --bg --https=443 http://127.0.0.1:80 >/dev/null 2>&1 || true
+    tailscale serve --bg --https=8444 http://127.0.0.1:3080 >/dev/null 2>&1 || true
+    tailscale serve --bg --https=8443 http://127.0.0.1:8188 >/dev/null 2>&1 || true
+  fi
+}
+
+fase_energia() {
+  # Perfiles de potencia (9 / 15 / 28 W) con ryzenadj; si no funciona en este firmware, el Núcleo usa
+  # el perfil de la plataforma o power-profiles-daemon.
+  apt_instalar power-profiles-daemon >/dev/null 2>&1 || true
+  if [ ! -x /usr/local/bin/ryzenadj ]; then
+    apt_instalar build-essential cmake libpci-dev git || return 1
+    rm -rf /tmp/ryzenadj
+    reintentar 3 git clone -q --depth 1 https://github.com/FlyGoat/RyzenAdj /tmp/ryzenadj || return 1
+    (cd /tmp/ryzenadj && mkdir -p build && cd build && cmake -DCMAKE_BUILD_TYPE=Release .. >/dev/null && make -j"$(nproc)" >/dev/null) || return 1
+    install -m 755 /tmp/ryzenadj/build/ryzenadj /usr/local/bin/ryzenadj
+  fi
+  if /usr/local/bin/ryzenadj -i >/dev/null 2>&1; then
+    log "energía: ryzenadj funciona"
+  else
+    log "energía: ryzenadj no puede leer la SMU en este equipo; el Núcleo usará platform_profile/power-profiles-daemon"
+    echo "ryzenadj sin acceso a la SMU" > "$VAR/fases/energia.aviso"
+  fi
+  [ -e /sys/class/power_supply/BAT0/charge_control_end_threshold ] || \
+    log "energía: el kernel no expone el límite de carga al 80 % (queda como no disponible)"
+  systemctl restart cerebro-nucleo.service
+}
+
+fase_wikipedia() {
+  # Wikipedia y Wikivoyage offline (vienen en la USB; la Wikipedia completa sin imágenes se baja sola enchufada).
+  local K=/var/lib/cerebro/kiwix z
+  command -v kiwix-serve >/dev/null || apt_instalar kiwix-tools aria2 || return 1
+  mkdir -p "$K"; chmod 755 "$K"
+  for z in "$K"/*.zim; do
+    [ -e "$z" ] || continue
+    grep -q "$(basename "$z")" "$K/library.xml" 2>/dev/null || kiwix-manage "$K/library.xml" add "$z" || return 1
+  done
+  [ -s "$K/library.xml" ] || { log "wikipedia: no hay libros en la USB; se bajan con la actualización"; \
+    printf '<?xml version="1.0" encoding="UTF-8"?>\n<library version="20110515"></library>\n' > "$K/library.xml"; }
+  chmod 644 "$K"/*.zim "$K/library.xml" 2>/dev/null
+  systemctl enable --now cerebro-kiwix.service cerebro-wikipedia.timer
+  # primera revisión: pasa de la versión «mini» de la USB a la completa sin imágenes si está enchufada y en casa
+  systemctl start --no-block cerebro-wikipedia.service
+  log "wikipedia: $(ls "$K"/*.zim 2>/dev/null | xargs -n1 basename 2>/dev/null | paste -sd' ' -)"
+}
+
+fase_modelos() {
+  # el modelo profundo (≈8 GB) se baja después de que lo esencial ya funciona
+  ollama list 2>/dev/null | awk 'NR>1{print $1}' | grep -qx "${MODELO_PROFUNDO:-gemma4:12b-it-qat}" && return 0
+  reintentar 5 /usr/bin/python3 /opt/cerebro/bin/cerebro-bajar modelo "${MODELO_PROFUNDO:-gemma4:12b-it-qat}"
+}
+
+fase_bazzite() {
+  # Solo USB A «Legion completa»: despliega Bazzite TV (la imagen de github.com/kfire75/legion-tvbox) en su partición.
+  [ "$(cat "$ETC/modo" 2>/dev/null)" = completa ] || { log "bazzite: esta Legion es «solo Cerebro IA»"; return 0; }
+  local P M=/mnt/bazzite IMG="${IMAGEN_BAZZITE:-ghcr.io/kfire75/bazzite-deck-tvbox:latest}" D U
+  P=$(blkid -L bazzite) || { log "bazzite: no encuentro la partición «bazzite»"; return 1; }
+  apt_instalar podman btrfs-progs || return 1
+  estado bazzite "bajando Bazzite TV (≈5,5 GB; se reanuda si se corta)…"
+  reintentar 5 podman pull -q "$IMG" >>"$LOGDIR/fases.log" 2>&1 || return 1
+  mountpoint -q "$M/boot/efi" && umount "$M/boot/efi"; mountpoint -q "$M" && umount "$M"
+  # partición vacía (si un intento anterior quedó a medias, se vuelve a formatear: solo es la de Bazzite)
+  mkfs.btrfs -q -f -L bazzite "$P" || return 1
+  mkdir -p "$M"; mount "$P" "$M" || return 1
+  mkdir -p "$M/boot/efi"; mount --bind /boot/efi "$M/boot/efi" || return 1
+  estado bazzite "instalando Bazzite TV en su partición…"
+  local args=(install to-filesystem --skip-fetch-check --target-imgref "$IMG" /target)
+  podman run --rm --privileged --pid=host --security-opt label=type:unconfined_t \
+      -v /dev:/dev -v /var/lib/containers:/var/lib/containers -v "$M":/target "$IMG" bootc "${args[@]}" >>"$LOGDIR/bazzite.log" 2>&1 || {
+    log "bazzite: bootc falló con SELinux; reintento sin SELinux (ver bazzite.log)"
+    umount "$M/boot/efi"; umount "$M"; mkfs.btrfs -q -f -L bazzite "$P"; mount "$P" "$M"; mkdir -p "$M/boot/efi"; mount --bind /boot/efi "$M/boot/efi"
+    podman run --rm --privileged --pid=host --security-opt label=type:unconfined_t \
+      -v /dev:/dev -v /var/lib/containers:/var/lib/containers -v "$M":/target "$IMG" bootc "${args[@]:0:5}" --disable-selinux /target \
+      >>"$LOGDIR/bazzite.log" 2>&1 || { umount "$M/boot/efi"; umount "$M"; return 1; }
+  }
+  # usuario de la TV (UID 1000: Bazzite entra solo con él en el modo Steam) con la misma contraseña de consola
+  D=$(ls -d "$M"/ostree/deploy/default/deploy/*.0 2>/dev/null | head -1)
+  if [ -n "$D" ] && ! awk -F: '$3==1000' "$D/etc/passwd" | grep -q .; then
+    U=legion
+    local H; H=$(awk -F: '$1=="cerebro"{print $2}' /etc/shadow)
+    echo "$U:x:1000:1000:Legion TV:/var/home/$U:/bin/bash" >> "$D/etc/passwd"
+    echo "$U:$H:$(( $(date +%s) / 86400 )):0:99999:7:::" >> "$D/etc/shadow"
+    echo "$U:x:1000:" >> "$D/etc/group"; echo "$U:!::" >> "$D/etc/gshadow"
+    if grep -q '^wheel:' "$D/etc/group"; then sed -i "s/^\(wheel:[^:]*:[^:]*:\)\(.*\)$/\1\2,$U/; s/^\(wheel:[^:]*:[^:]*:\),/\1/" "$D/etc/group"
+    else echo "wheel:x:10:$U" >> "$D/etc/group"; fi
+    mkdir -p "$M/ostree/deploy/default/var/home/$U"
+    cp -a "$D/etc/skel/." "$M/ostree/deploy/default/var/home/$U/" 2>/dev/null
+    chown -R 1000:1000 "$M/ostree/deploy/default/var/home/$U"; chmod 700 "$M/ostree/deploy/default/var/home/$U"
+    echo "${NOMBRE:-legion-ia}" | sed 's/^legion-ia/legion-tv/' > "$D/etc/hostname"
+    # SELinux: etiquetar lo que añadimos en el primer arranque de Bazzite
+    grep -qs '^SELINUX=\(enforcing\|permissive\)' "$D/etc/selinux/config" && touch "$D/.autorelabel"
+    log "bazzite: usuario $U (UID 1000) creado; entra solo al modo Steam"
+  fi
+  sync; umount "$M/boot/efi"; umount "$M"
+  refind_primero
+  log "bazzite: instalado desde $IMG"
+}
+
+fase_medir() {
+  # velocidad y memoria reales de los dos modelos en esta Legion (la portada las muestra)
+  /usr/bin/python3 /opt/cerebro/bin/cerebro-medir >>"$LOGDIR/fases.log" 2>&1 || return 1
+  log "medir: $(jq -c '.modelos | map_values({gen_tok_s, mem_pico_usada_gb})' /var/lib/cerebro/medidas.json 2>/dev/null)"
+}
+
+fase_refind() {
+  # Menú de arranque «TV y Juegos / Cerebro IA». Bazzite se instala después en el espacio libre y aparece solo.
+  echo "refind refind/install_to_esp boolean true" | debconf-set-selections
+  apt_instalar refind || return 1
+  [ -f /boot/efi/EFI/refind/refind.conf ] || refind-install >>"$LOGDIR/fases.log" 2>&1 || return 1
+  local R=/boot/efi/EFI/refind
+  mkdir -p "$R/themes/legion"; cp -f /opt/cerebro/refind-tema/* "$R/themes/legion/"
+  grep -q '^include themes/legion/theme.conf' "$R/refind.conf" || echo 'include themes/legion/theme.conf' >> "$R/refind.conf"
+  refind_primero
+  log "refind: instalado con el tema Legion"
+}
+
+refind_primero() {
+  # rEFInd primero en el orden de arranque; las demás entradas (Windows, Bazzite, Ubuntu) se quedan detrás, sin borrar
+  local e resto
+  e=$(efibootmgr | grep -i 'rEFInd' | head -1 | grep -oE 'Boot[0-9A-Fa-f]{4}' | cut -c5-)
+  if [ -n "$e" ]; then
+    resto=$(efibootmgr | awk -F': ' '/^BootOrder/{print $2}' | tr ',' '\n' | grep -vi "^$e$" | paste -sd, -)
+    efibootmgr -o "$e${resto:+,$resto}" >/dev/null
+  fi
+}
+
+fase_panel() {
+  mkdir -p /opt/cerebro/panel
+  reintentar 3 curl -fsSL -o /opt/cerebro/panel/cerebro_nodo.py https://boularesaiagent.netlify.app/cerebro/nodo/cerebro_nodo.py || return 1
+  chown -R cerebro:cerebro /opt/cerebro/panel
+  systemctl enable --now cerebro-panel.service
+}
+
+
+ESENCIALES=" red base ollama dsh servir "
+# USB ligera: primero lo que hace funcionar la IA y el menú; luego lo pesado (Bazzite, 12B, imágenes, Wikipedia)
+for f in red base nombre tailscale cortafuegos ollama dsh servir refind bazzite energia modelos imagenes wikipedia medir claude panel; do
+  hecha "$f" && continue
+  [ -f "$VAR/fases/$f.error" ] && continue
+  estado "$f" "en curso"
+  log "== fase $f"
+  if "fase_$f"; then
+    marcar "$f"; log "fase $f: OK"
+  else
+    n=$(( $(cat "$VAR/fases/$f.intentos" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$VAR/fases/$f.intentos"
+    if [[ "$ESENCIALES" == *" $f "* ]] || [ "$n" -lt 4 ]; then
+      estado "$f" "falló (intento $n), se reintenta en 2 minutos"
+      log "fase $f: FALLÓ (intento $n)"; exit 1
+    fi
+    echo "falló $n veces; ver /var/log/cerebro/fases.log" > "$VAR/fases/$f.error"
+    log "fase $f: la dejo marcada con error y sigo"
+  fi
+done
+
+avisos=$(cd "$VAR/fases" && ls -- *.error *.aviso 2>/dev/null | sed -E 's/\.(error|aviso)$//' | sort -u | paste -sd, -)
+if [ -n "$avisos" ]; then
+  estado listo "Cerebro IA listo con avisos: $avisos"
+else
+  estado listo "Cerebro IA listo"
+fi
+log "Cerebro IA listo"
+exit 0

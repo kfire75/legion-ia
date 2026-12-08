@@ -1,0 +1,15 @@
+[Unit]
+Description=Cerebro: nodo del panel (latido en 🧠 Cerebro → Máquinas)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=cerebro
+Environment=HOME=/home/cerebro
+WorkingDirectory=/opt/cerebro/panel
+ExecStart=/usr/bin/python3 /opt/cerebro/panel/cerebro_nodo.py
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,18 @@
+[Unit]
+Description=Cerebro IA: Wikipedia y Wikivoyage offline (kiwix-serve, 127.0.0.1:8090/wiki)
+After=network.target
+ConditionPathExists=/var/lib/cerebro/kiwix/library.xml
+
+[Service]
+ExecStart=/usr/bin/kiwix-serve --library --monitorLibrary --address=127.0.0.1 --port=8090 --urlRootLocation=/wiki /var/lib/cerebro/kiwix/library.xml
+Restart=always
+RestartSec=10
+DynamicUser=yes
+ReadOnlyPaths=/var/lib/cerebro/kiwix
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

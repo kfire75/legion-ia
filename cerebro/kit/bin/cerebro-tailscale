@@ -1,0 +1,44 @@
+#!/bin/bash
+# Une la Legion (legion-ia) a la red Tailscale de Karim y la mantiene unida.
+# - Con llave (/etc/cerebro/tailscale-authkey): entra solo y la llave se borra del disco al terminar.
+# - Sin llave: muestra un enlace + QR (pantalla del equipo y http://<ip-local>:4010) para aprobarlo desde el celular.
+. /opt/cerebro/lib.sh
+URL="$VAR/tailscale-url"
+TSIP="$VAR/tailscale-ip"
+
+estado_ts() { tailscale status --json 2>/dev/null | jq -r '.BackendState // "?"'; }
+
+while true; do
+  if ! systemctl is-active --quiet tailscaled; then systemctl start tailscaled; sleep 5; fi
+  st=$(estado_ts)
+  if [ "$st" = "Running" ]; then
+    if [ -f "$URL" ] || [ -f "$ETC/tailscale-authkey" ]; then
+      # recién unido: la web de la IA se publica con HTTPS en el nombre de Tailscale
+      tailscale serve --bg --https=443 http://127.0.0.1:80 >/dev/null 2>&1 || true
+      tailscale serve --bg --https=8444 http://127.0.0.1:3080 >/dev/null 2>&1 || true
+      tailscale serve --bg --https=8443 http://127.0.0.1:8188 >/dev/null 2>&1 || true
+      systemctl try-restart cerebro-dsh.service
+    fi
+    rm -f "$URL"
+    tailscale ip -4 2>/dev/null | head -1 > "$TSIP"
+    tailscale set --ssh --hostname="$(hostname)" >/dev/null 2>&1 || true
+    if [ -f "$ETC/tailscale-authkey" ]; then rm -f "$ETC/tailscale-authkey"; log "tailscale: unido; llave borrada del disco"; fi
+    sleep 60; continue
+  fi
+  rm -f "$TSIP"
+  if [ -s "$ETC/tailscale-authkey" ]; then
+    log "tailscale: entrando con llave"
+    if tailscale up --auth-key="file:$ETC/tailscale-authkey" --ssh --hostname="$(hostname)" --timeout=180s >>"$LOGDIR/tailscale.log" 2>&1; then
+      continue
+    fi
+    log "tailscale: la llave no funcionó (¿vencida o usada?); paso al enlace con QR"
+    mv -f "$ETC/tailscale-authkey" "$ETC/tailscale-authkey.no-funciono"
+  fi
+  log "tailscale: esperando aprobación con enlace/QR"
+  timeout 1800 tailscale up --ssh --hostname="$(hostname)" 2>&1 | while IFS= read -r linea; do
+    echo "$linea" >> "$LOGDIR/tailscale.log"
+    u=$(grep -oE 'https://login\.tailscale\.com/a/[A-Za-z0-9]+' <<<"$linea")
+    [ -n "$u" ] && echo "$u" > "$URL"
+  done
+  sleep 5
+done

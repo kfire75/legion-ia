@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Descargas grandes del primer arranque (USB ligera): reanudables, verificadas y con progreso en la TV.
+
+  cerebro-bajar modelo <nombre-ollama>                 Ollama /api/pull (reanuda y verifica cada capa por sha256)
+  cerebro-bajar archivo <url> <destino> [sha256|hf]    HTTP con Range (reanuda); «hf» toma el sha256 de Hugging Face
+El progreso va a /var/lib/cerebro/fase.json («detalle»), que muestran la TV y la portada.
+"""
+import hashlib
+import json
+import os
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+FASE = "/var/lib/cerebro/fase.json"
+OLLAMA = "http://127.0.0.1:11434"
+_ultimo = [0.0]
+
+
+def progreso(texto, forzar=False):
+    if not forzar and time.time() - _ultimo[0] < 5:
+        return
+    _ultimo[0] = time.time()
+    try:
+        d = json.load(open(FASE))
+    except Exception:
+        d = {}
+    d["detalle"] = texto
+    tmp = FASE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f, ensure_ascii=False)
+    os.replace(tmp, FASE)
+    print(texto, flush=True)
+
+
+def gb(b):
+    return f"{b / 1e9:.1f} GB".replace(".", ",")
+
+
+def modelo(nombre):
+    req = urllib.request.Request(OLLAMA + "/api/pull", json.dumps({"model": nombre, "stream": True}).encode(),
+                                 {"Content-Type": "application/json"})
+    capas = {}
+    with urllib.request.urlopen(req, timeout=3600) as r:
+        for linea in r:
+            if not linea.strip():
+                continue
+            m = json.loads(linea)
+            if m.get("error"):
+                raise SystemExit(f"ollama: {m['error']}")
+            if m.get("digest") and m.get("total"):
+                capas[m["digest"]] = (m.get("completed", 0), m["total"])
+            hecho = sum(c for c, _ in capas.values())
+            total = sum(t for _, t in capas.values())
+            if total:
+                progreso(f"bajando {nombre}: {gb(hecho)} de {gb(total)} ({100 * hecho // total} %)")
+            if m.get("status") == "success":
+                progreso(f"{nombre}: listo", True)
+                return
+
+
+def sha_hf(url):
+    """sha256 publicado por Hugging Face para un archivo LFS (…/resolve/main/archivo)."""
+    p = urllib.parse.urlsplit(url).path.split("/")
+    i = p.index("resolve")
+    repo, rama, ruta = "/".join(p[1:i]), p[i + 1], "/".join(p[i + 2:])
+    api = f"https://huggingface.co/api/models/{repo}/tree/{rama}/{os.path.dirname(ruta)}".rstrip("/")
+    for e in json.load(urllib.request.urlopen(api, timeout=60)):
+        if e.get("path") == ruta and e.get("lfs"):
+            return e["lfs"]["oid"]
+    return None
+
+
+def archivo(url, destino, sha=None):
+    if sha == "hf":
+        sha = sha_hf(url)
+    parcial = destino + ".parcial"
+    os.makedirs(os.path.dirname(destino) or ".", exist_ok=True)
+    if os.path.exists(destino) and not sha:
+        return
+    if os.path.exists(destino) and sha and suma(destino) == sha:
+        progreso(f"{os.path.basename(destino)}: ya estaba y está bien", True)
+        return
+    if os.path.exists(destino):
+        os.replace(destino, parcial)
+    for intento in range(1, 6):
+        try:
+            ya = os.path.getsize(parcial) if os.path.exists(parcial) else 0
+            req = urllib.request.Request(url, headers={"Range": f"bytes={ya}-", "User-Agent": "legion-ia"} if ya else
+                                         {"User-Agent": "legion-ia"})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                if ya and r.status != 206:
+                    ya = 0
+                total = ya + int(r.headers.get("Content-Length") or 0)
+                with open(parcial, "ab" if ya else "wb") as f:
+                    while True:
+                        b = r.read(1 << 20)
+                        if not b:
+                            break
+                        f.write(b)
+                        ya += len(b)
+                        if total:
+                            progreso(f"bajando {os.path.basename(destino)}: {gb(ya)} de {gb(total)} ({100 * ya // total} %)")
+            break
+        except Exception as e:
+            progreso(f"{os.path.basename(destino)}: se cortó ({e}); reanudo (intento {intento})", True)
+            time.sleep(15 * intento)
+    else:
+        raise SystemExit("no pude bajar " + url)
+    if sha:
+        progreso(f"verificando {os.path.basename(destino)}…", True)
+        real = suma(parcial)
+        if real != sha:
+            os.remove(parcial)
+            raise SystemExit(f"{destino}: sha256 no coincide ({real} ≠ {sha}); se borró para bajarlo de nuevo")
+    os.replace(parcial, destino)
+    progreso(f"{os.path.basename(destino)}: listo", True)
+
+
+def suma(ruta):
+    h = hashlib.sha256()
+    with open(ruta, "rb") as f:
+        for b in iter(lambda: f.read(1 << 22), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a[:1] == ["modelo"] and len(a) == 2:
+        modelo(a[1])
+    elif a[:1] == ["archivo"] and len(a) in (3, 4):
+        archivo(a[1], a[2], a[3] if len(a) == 4 else None)
+    else:
+        sys.exit(__doc__)

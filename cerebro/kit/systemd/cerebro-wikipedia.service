@@ -1,0 +1,11 @@
+[Unit]
+Description=Cerebro IA: actualizar Wikipedia offline (solo enchufada y sin datos del celular)
+After=network-online.target cerebro-kiwix.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/cerebro/bin/cerebro-wikipedia-actualizar
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=12h

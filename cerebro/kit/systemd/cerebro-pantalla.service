@@ -1,0 +1,13 @@
+[Unit]
+Description=Cerebro IA: pantalla de bienvenida en la TV
+After=systemd-user-sessions.service
+Conflicts=getty@tty1.service
+
+[Service]
+ExecStartPre=-/usr/bin/chvt 1
+ExecStart=/opt/cerebro/bin/cerebro-pantalla
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

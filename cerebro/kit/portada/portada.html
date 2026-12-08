@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#070a14">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icono.svg">
+<link rel="apple-touch-icon" href="/icono.svg">
+<title>Legion IA</title>
+<style>
+/* Legion IA v1.5 «Núcleo»: portada oscura con cristal, núcleo de voz, chat con punto de ruta, router y ajustes.
+   Sin fuentes ni scripts externos: funciona sin internet. */
+:root{color-scheme:dark;--bg:#070a14;--ink:#eef2ff;--mute:#98a2c3;--glass:rgba(255,255,255,.06);--edge:rgba(255,255,255,.12);
+ --cy:#4de3ff;--vi:#8b5cff;--mg:#ff4f9a;--gr:#3ee6a0;--am:#ffc34d;--disp:"Space Grotesk","SF Pro Display","Segoe UI",system-ui,sans-serif}
+*{box-sizing:border-box;min-width:0;-webkit-tap-highlight-color:transparent}
+html,body{height:100%}
+body{margin:0;background:radial-gradient(900px 600px at 15% -10%,#1a2350 0,transparent 60%),radial-gradient(800px 600px at 100% 110%,#2a1450 0,transparent 55%),var(--bg);
+ background-attachment:fixed;color:var(--ink);font:15px/1.5 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip}
+h1,h2,h3,.num{font-family:var(--disp);letter-spacing:-.02em;margin:0}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer}
+button:focus-visible,input:focus-visible,a:focus-visible{outline:2px solid var(--cy);outline-offset:2px}
+a{color:inherit;text-decoration:none}
+.app{max-width:520px;margin:0 auto;min-height:100%;display:flex;flex-direction:column}
+.top{display:flex;align-items:center;gap:10px;padding:calc(10px + env(safe-area-inset-top)) 18px 4px;font-size:13px;font-weight:600}
+.top .dotorb{width:14px;height:14px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#fff,var(--cy) 25%,var(--vi));box-shadow:0 0 10px rgba(77,227,255,.6)}
+.top .sp{flex:1}
+.top .lnk{display:inline-flex;align-items:center;gap:6px;color:var(--mute);font-weight:500}
+.dot{width:8px;height:8px;border-radius:50%;flex:none;display:inline-block}
+.view{flex:1;padding:8px 16px calc(96px + env(safe-area-inset-bottom));display:none}
+.view.on{display:block}
+.tabs{position:fixed;left:0;right:0;bottom:0;z-index:5;background:rgba(8,11,23,.86);border-top:1px solid var(--edge);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
+.tabs div{max-width:520px;margin:0 auto;display:grid;grid-template-columns:repeat(5,1fr);padding:6px 8px calc(8px + env(safe-area-inset-bottom))}
+.tabs button{background:none;border:0;padding:6px 0;font-size:11px;color:var(--mute);display:flex;flex-direction:column;align-items:center;gap:3px;min-height:48px}
+.tabs button.on{color:var(--cy)}
+.tabs svg{width:23px;height:23px}
+.glass{background:var(--glass);border:1px solid var(--edge);border-radius:22px;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+.hello{padding:10px 4px 14px}
+.hello h2{font-size:30px;line-height:1.05}
+.hello p{margin:6px 0 0;color:var(--mute)}
+.coreCard{display:flex;align-items:center;gap:16px;padding:16px;margin-bottom:12px;width:100%;text-align:left}
+.orb{position:relative;flex:none;width:78px;height:78px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#fff 0,var(--cy) 22%,var(--vi) 70%,#2a1a6a 100%);box-shadow:0 0 30px rgba(77,227,255,.55),0 0 70px rgba(139,92,255,.35)}
+.orb::after{content:"";position:absolute;inset:-9px;border-radius:50%;border:1.5px dashed rgba(77,227,255,.5)}
+@media(prefers-reduced-motion:no-preference){.orb::after{animation:gira 18s linear infinite}@keyframes gira{to{transform:rotate(360deg)}}}
+.coreCard b{font-family:var(--disp);font-size:19px;display:block}
+.coreCard span{color:var(--mute);font-size:13px}
+.bento{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.tile{position:relative;padding:14px;min-height:98px;display:flex;flex-direction:column;justify-content:space-between;text-align:left;border-radius:20px}
+.tile b{font-family:var(--disp);font-size:16px}
+.tile span{font-size:12px;color:var(--mute)}
+.tile.big{grid-column:span 2;min-height:118px;background:linear-gradient(135deg,rgba(77,227,255,.16),rgba(139,92,255,.16))}
+.tile .ico{width:30px;height:30px;border-radius:10px;display:grid;place-items:center;font-family:var(--disp);font-weight:700;font-size:13px}
+.tile.pronto{opacity:.55}
+.tile .pill{position:absolute;top:12px;right:12px;font-size:10px;letter-spacing:.04em;text-transform:uppercase;padding:2px 7px;border-radius:99px;border:1px solid var(--edge);color:var(--mute)}
+.status{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;padding:10px 12px;margin-top:12px;font-size:11px;color:var(--mute);text-align:center}
+.status .num{display:block;font-size:16px;color:var(--ink)}
+.ring{height:4px;border-radius:4px;background:rgba(255,255,255,.1);margin-top:6px;overflow:hidden}
+.ring i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--cy),var(--vi));transition:width .6s}
+.aviso{margin-top:12px;padding:12px 14px;font-size:13px;color:var(--mute)}
+.aviso b{color:var(--ink)}
+/* chat */
+.chathead{display:flex;align-items:center;gap:10px;padding:4px 2px 12px}
+.chathead .orb{width:36px;height:36px}
+.chathead .orb::after{inset:-5px}
+.seg{display:flex;gap:4px;padding:3px;border-radius:12px;background:rgba(255,255,255,.06)}
+.seg button{border:0;background:none;padding:6px 10px;border-radius:9px;font-size:12px;color:var(--mute);min-height:34px}
+.seg button.on{background:rgba(255,255,255,.14);color:var(--ink)}
+.chathead .seg{margin-left:auto}
+.msgs{display:flex;flex-direction:column;gap:10px;padding-bottom:8px}
+.m{max-width:88%;padding:10px 13px;border-radius:18px;font-size:14.5px;overflow-wrap:anywhere}
+.m.me{align-self:flex-end;background:linear-gradient(135deg,#3348d8,#6b3fd1);border-bottom-right-radius:6px;white-space:pre-wrap}
+.m.ai{align-self:flex-start;background:var(--glass);border:1px solid var(--edge);border-bottom-left-radius:6px}
+.m.ai p{margin:0 0 8px}.m.ai p:last-of-type{margin:0}
+.m.ai code{background:rgba(255,255,255,.08);padding:1px 5px;border-radius:5px;font-size:13px}
+.m.ai pre{background:rgba(0,0,0,.35);padding:10px;border-radius:10px;overflow-x:auto;font-size:12.5px}
+.route{display:flex;align-items:center;gap:6px;margin-top:7px;font-size:11px;color:var(--mute)}
+.typing::after{content:"▍";animation:parp 1s steps(2) infinite;color:var(--cy)}
+@keyframes parp{50%{opacity:0}}
+.compose{display:flex;gap:8px;padding:10px 0 4px;position:sticky;bottom:calc(70px + env(safe-area-inset-bottom));background:linear-gradient(transparent,var(--bg) 35%)}
+.compose input{flex:1;font-size:16px;padding:12px 14px;border-radius:16px;border:1px solid var(--edge);background:rgba(255,255,255,.06)}
+.compose button{width:48px;border-radius:16px;border:0;background:linear-gradient(135deg,var(--cy),var(--vi));color:#071022;font-weight:700;font-size:18px}
+.compose button.stop{background:rgba(255,79,154,.85);color:#fff}
+.hint{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 2px}
+.hint button{border:1px solid var(--edge);background:rgba(255,255,255,.04);border-radius:99px;padding:6px 11px;font-size:12px;min-height:34px}
+.leyenda{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:11px;color:var(--mute);margin:2px 2px 10px}
+.leyenda span{display:inline-flex;align-items:center;gap:5px}
+/* voz */
+.voice{display:flex;flex-direction:column;align-items:center;text-align:center;padding-top:16px}
+.bigorb{position:relative;width:210px;height:210px;margin:40px 0 46px;border-radius:50%;border:0;background:radial-gradient(circle at 38% 32%,#fff 0,var(--cy) 18%,var(--vi) 62%,#1d1250 100%);box-shadow:0 0 60px rgba(77,227,255,.5),0 0 140px rgba(139,92,255,.4)}
+.bigorb::before,.bigorb::after{content:"";position:absolute;border-radius:50%;border:1px solid rgba(77,227,255,.35)}
+.bigorb::before{inset:-22px;border-style:dashed}
+.bigorb::after{inset:-46px;border-color:rgba(139,92,255,.25)}
+.listening .bigorb{animation:respira 1.6s ease-in-out infinite}
+.thinking .bigorb{animation:respira 3s ease-in-out infinite;filter:hue-rotate(35deg)}
+@keyframes respira{50%{transform:scale(1.06);box-shadow:0 0 90px rgba(77,227,255,.7),0 0 180px rgba(139,92,255,.55)}}
+@media(prefers-reduced-motion:reduce){.listening .bigorb,.thinking .bigorb{animation:none}}
+.wave{display:flex;gap:4px;height:36px;align-items:center;justify-content:center;margin-bottom:12px}
+.wave i{width:4px;height:4px;border-radius:3px;background:var(--cy);opacity:.8;transition:height .09s}
+.vstate{font-family:var(--disp);font-size:22px}
+.vtext{color:var(--mute);min-height:66px;margin:8px 6px 0;font-size:15px;max-width:40ch}
+.chipsrow{display:flex;gap:6px;flex-wrap:wrap;justify-content:center;margin-top:14px}
+.chip{display:inline-flex;align-items:center;gap:6px;font-size:12px;padding:6px 10px;border-radius:99px;border:1px solid var(--edge);background:rgba(255,255,255,.05)}
+/* router y ajustes */
+.rhead{padding:6px 2px 12px}
+.rhead h2{font-size:24px}
+.rhead span{color:var(--mute);font-size:13px}
+.speed{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px}
+.speed div{padding:14px}
+.speed .num{font-size:24px;font-weight:700;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.speed span{font-size:12px;color:var(--mute)}
+.sw{display:flex;align-items:center;gap:12px;padding:12px 14px;border-bottom:1px solid var(--edge)}
+.sw:last-child{border:0}
+.sw>div{flex:1}
+.sw b{display:block;font-size:14px}
+.sw span{font-size:12px;color:var(--mute)}
+.tog{width:50px;height:30px;border-radius:99px;border:0;background:rgba(255,255,255,.15);position:relative;flex:none}
+.tog::after{content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:#fff;transition:left .2s}
+.tog[aria-pressed=true]{background:linear-gradient(90deg,var(--cy),var(--vi))}
+.tog[aria-pressed=true]::after{left:23px}
+.tog:disabled{opacity:.4;cursor:not-allowed}
+.btn{border:1px solid var(--edge);background:rgba(255,255,255,.07);border-radius:12px;padding:8px 13px;font-size:13px;min-height:38px;flex:none;display:inline-flex;align-items:center}
+.btn:disabled{opacity:.5}
+.dev{display:flex;justify-content:space-between;gap:10px;padding:10px 14px;font-size:13px;border-bottom:1px solid var(--edge)}
+.dev:last-child{border:0}
+.sec{font-size:12px;color:var(--mute);margin:16px 4px 6px;text-transform:uppercase;letter-spacing:.06em}
+.v2{font-size:10px;padding:1px 6px;border-radius:99px;border:1px solid var(--edge);color:var(--mute);margin-left:6px;vertical-align:1px;display:inline!important}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:8px 14px;border-bottom:1px solid var(--edge)}
+th{color:var(--mute);font-weight:500;font-size:12px}
+td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.barra{height:6px;border-radius:6px;background:rgba(255,255,255,.1);overflow:hidden;margin-top:8px}
+.barra i{display:block;height:100%;background:linear-gradient(90deg,var(--cy),var(--vi))}
+.perfiles{display:grid;grid-template-columns:repeat(4,1fr)}
+.perfiles button{padding:8px 4px}
+.nota{font-size:12px;color:var(--mute);padding:0 14px 12px}
+.vacio{padding:14px;color:var(--mute);font-size:13px}
+</style>
+</head>
+<body>
+<div class="app">
+ <div class="top"><span class="dotorb"></span><span>Legion IA</span><span class="sp"></span>
+  <span class="lnk"><span class="dot" id="conxdot" style="background:var(--mute)"></span><span id="conxtxt">…</span></span>
+  <span id="hora">--:--</span></div>
+
+ <!-- PORTADA -->
+ <section class="view on" id="v-home" aria-label="Portada">
+  <div class="hello"><h2 id="saludo">Hola</h2><p id="sub">Conectando con la Legion…</p></div>
+  <button class="glass coreCard" data-go="voz"><div class="orb"></div><div><b>Toca y habla</b><span id="coreinfo">El Núcleo te escucha</span></div></button>
+  <div class="bento">
+   <button class="glass tile big" data-go="chat"><div class="ico" style="background:rgba(77,227,255,.2);color:var(--cy)">Ch</div><div><b>Chat</b><br><span id="ultimo">El Núcleo elige dónde contesta</span></div></button>
+   <a class="glass tile" href="/wiki/" target="_blank" rel="noopener"><div class="ico" style="background:rgba(139,92,255,.22);color:#b9a2ff">Wi</div><div><b>Wikipedia</b><br><span id="wikiinfo">Offline · Wikivoyage</span></div></a>
+   <a class="glass tile" id="t-img" href="#" target="_blank" rel="noopener"><div class="ico" style="background:rgba(255,79,154,.18);color:var(--mg)">Im</div><div><b>Imágenes</b><br><span>Genera con SDXL Lightning</span></div></a>
+   <button class="glass tile" data-go="router"><div class="ico" style="background:rgba(77,227,255,.2);color:var(--cy)">Rt</div><div><b>Router</b><br><span id="rtinfo">Wi‑Fi Legion‑IA</span></div></button>
+   <a class="glass tile" href="https://claude.ai/" target="_blank" rel="noopener"><div class="ico" style="background:rgba(255,79,154,.18);color:var(--mg)">Cl</div><div><b>Claude</b><br><span>Con tu permiso · con internet</span></div></a>
+   <div class="glass tile pronto" aria-disabled="true"><span class="pill">pronto</span><div class="ico" style="background:rgba(62,230,160,.18);color:var(--gr)">Tr</div><div><b>Intérprete</b><br><span>es ⇄ en ⇄ fr</span></div></div>
+   <div class="glass tile pronto" aria-disabled="true"><span class="pill">pronto</span><div class="ico" style="background:rgba(255,195,77,.18);color:var(--am)">Do</div><div><b>Documentos</b><br><span>Tus PDF, privados</span></div></div>
+   <div class="glass tile pronto" aria-disabled="true"><span class="pill">pronto</span><div class="ico" style="background:rgba(62,230,160,.18);color:var(--gr)">Re</div><div><b>Reuniones</b><br><span>Graba y resume</span></div></div>
+  </div>
+  <div class="glass status">
+   <div><span class="num" id="s-bat">–</span><span id="s-batl">batería</span><div class="ring"><i id="r-bat"></i></div></div>
+   <div><span class="num" id="s-temp">–</span>temp.<div class="ring"><i id="r-temp"></i></div></div>
+   <div><span class="num" id="s-w">–</span><span id="s-perf">perfil</span><div class="ring"><i id="r-w"></i></div></div>
+   <div><span class="num" id="s-mem">–</span>GB libres<div class="ring"><i id="r-mem"></i></div></div>
+  </div>
+  <div class="glass aviso" id="instal" hidden></div>
+ </section>
+
+ <!-- CHAT -->
+ <section class="view" id="v-chat" aria-label="Chat">
+  <div class="chathead"><div class="orb"></div><div><h3 style="font-size:17px">Núcleo</h3><span style="font-size:12px;color:var(--mute)">elige dónde corre cada respuesta</span></div>
+   <div class="seg" role="group" aria-label="Privacidad"><button class="on" data-priv="auto" aria-pressed="true">Auto</button><button data-priv="priv" aria-pressed="false">Privado</button></div></div>
+  <div class="leyenda"><span><i class="dot" style="background:var(--cy)"></i>Legion rápido</span><span><i class="dot" style="background:var(--vi)"></i>Legion profundo</span><span><i class="dot" style="background:var(--gr)"></i>Cerebro de casa</span><span><i class="dot" style="background:var(--mg)"></i>Claude</span></div>
+  <div class="msgs" id="msgs" aria-live="polite"></div>
+  <div class="hint" id="hints"></div>
+  <form class="compose" id="form"><input id="q" placeholder="Pregúntale algo…" autocomplete="off" enterkeyhint="send" aria-label="Mensaje"><button id="enviar" aria-label="Enviar">↑</button></form>
+  <div class="hint"><a class="chip" id="harness" href="#" target="_blank" rel="noopener">Chat completo (DeepSeek Harness) ↗</a><button class="chip" id="borrar" type="button">Borrar conversación</button></div>
+ </section>
+
+ <!-- VOZ -->
+ <section class="view" id="v-voz" aria-label="Voz">
+  <div class="voice" id="vbox">
+   <div class="chipsrow"><span class="chip">Asistente</span></div>
+   <button class="bigorb" id="orb" aria-label="Hablar"></button>
+   <div class="wave" id="wave" aria-hidden="true"></div>
+   <div class="vstate" id="vstate">Toca para hablar</div>
+   <div class="vtext" id="vtext">Te respondo en voz alta y te digo dónde lo pensé.</div>
+   <div class="chipsrow"><span class="chip" id="vruta"><i class="dot" style="background:var(--cy)"></i>Gemma 4 E4B · local</span><span class="chip">Voz del celular</span></div>
+  </div>
+ </section>
+
+ <!-- ROUTER -->
+ <section class="view" id="v-router" aria-label="Router">
+  <div class="rhead"><h2>Router de viaje</h2><span id="r-sub">Leyendo la red…</span></div>
+  <div class="speed"><div class="glass"><span class="num" id="r-ent">–</span><span>Wi‑Fi de entrada</span></div><div class="glass"><span class="num" id="r-n">0</span><span>equipos en Legion‑IA</span></div></div>
+  <div class="glass">
+   <div class="sw"><div><b>Wi‑Fi propia «Legion‑IA»</b><span id="r-propia">Se enciende sola si no hay internet</span></div><button class="tog" id="r-tog" aria-pressed="false" disabled aria-label="Wi‑Fi propia"></button></div>
+   <div class="sw"><div><b>Escudo de anuncios <span class="v2">v2</span></b><span>AdGuard Home para toda la red</span></div><button class="tog" disabled aria-pressed="false" aria-label="Escudo de anuncios"></button></div>
+   <div class="sw"><div><b>Salir por casa <span class="v2">v2</span></b><span>Tailscale: bancos y streaming como en tu país</span></div><button class="tog" disabled aria-pressed="false" aria-label="Salir por casa"></button></div>
+  </div>
+  <div class="sec">Equipos conectados</div>
+  <div class="glass" id="devs"><div class="vacio">Ninguno por ahora.</div></div>
+  <div class="hint" style="margin-top:12px"><a class="btn" id="r-wifi" href="#" target="_blank" rel="noopener">Elegir otra Wi‑Fi ↗</a></div>
+ </section>
+
+ <!-- AJUSTES -->
+ <section class="view" id="v-ajustes" aria-label="Ajustes">
+  <div class="rhead"><h2>Ajustes</h2><span>Energía, modelos, privacidad y Wikipedia</span></div>
+  <div class="sec">Tú</div>
+  <div class="glass">
+   <div class="sw"><div><b>Tu nombre</b><span id="p-nom">—</span></div><button class="btn" id="b-nom">Cambiar</button></div>
+  </div>
+  <div class="sec">Energía</div>
+  <div class="glass">
+   <div class="seg perfiles" role="group" aria-label="Perfil de energía" id="perfiles" style="margin:10px">
+    <button data-perfil="auto">Auto</button><button data-perfil="silencio">Silencio</button><button data-perfil="equilibrado">Equilibrado</button><button data-perfil="turbo">Turbo</button></div>
+   <div class="nota" id="e-nota">Auto: silencio en batería, equilibrado enchufada, turbo con el modelo profundo o imágenes.</div>
+  </div>
+  <div class="sec">Modelos</div>
+  <div class="glass">
+   <div class="sw"><div><b>Rápido · Gemma 4 E4B</b><span id="m-rap">Siempre cargado</span></div></div>
+   <div class="sw"><div><b>Profundo · Gemma 4 12B</b><span id="m-pro">Bajo pedido; se va a los 5 min sin uso</span></div><button class="btn" id="b-pro">Cargar</button></div>
+   <div class="sw"><div><b>Modo privado</b><span>Nada sale de la Legion: ni Cerebro ni Claude</span></div><button class="tog" id="t-priv" aria-pressed="false" aria-label="Modo privado"></button></div>
+  </div>
+  <div class="sec">Medidas reales</div>
+  <div class="glass">
+   <table><thead><tr><th>Modelo</th><th style="text-align:right">Escribe</th><th style="text-align:right">Lee</th><th style="text-align:right">Memoria</th></tr></thead><tbody id="medidas"><tr><td colspan="4" class="vacio">Aún sin medir.</td></tr></tbody></table>
+   <div class="sw"><div><span id="med-fecha">Se mide sola al primer arranque.</span></div><button class="btn" id="b-medir">Medir ahora</button></div>
+  </div>
+  <div class="sec">Wikipedia offline</div>
+  <div class="glass">
+   <div class="sw"><div><b id="w-ver">Wikipedia y Wikivoyage</b><span id="w-est">Se actualiza sola cada mes, enchufada y sin datos del celular.</span><div class="barra" id="w-barra" hidden><i id="w-prog" style="width:0"></i></div></div><button class="btn" id="b-wiki">Actualizar</button></div>
+  </div>
+  <div class="sec">Actualizaciones</div>
+  <div class="glass">
+   <div class="sw"><div><b id="u-ver">Cerebro IA</b><span id="u-est">Se revisa sola cada día; si una versión nueva falla, vuelve sola a la anterior.</span></div><button class="btn" id="b-act">Buscar ahora</button></div>
+   <div class="sw"><div><b>Canal</b><span>Estable, o Pruebas para recibir antes las novedades</span></div>
+    <div class="seg" role="group" aria-label="Canal de actualizaciones" id="canales"><button data-canal="estable">Estable</button><button data-canal="pruebas">Pruebas</button></div></div>
+  </div>
+  <div class="sec">Más</div>
+  <div class="glass">
+   <a class="sw" id="a-wifi" href="#" target="_blank" rel="noopener"><div><b>Wi‑Fi</b><span>Elegir la red de internet de la Legion</span></div>↗</a>
+   <a class="sw" id="a-estado" href="#" target="_blank" rel="noopener"><div><b>Estado e instalación</b><span>Fases, registros y modelos</span></div>↗</a>
+  </div>
+ </section>
+</div>
+
+<nav class="tabs" aria-label="Pantallas"><div>
+ <button class="on" data-go="home"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="5" rx="2"/><rect x="13" y="10" width="8" height="11" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/></svg>Portada</button>
+ <button data-go="chat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5h16v11H9l-5 4z"/></svg>Chat</button>
+ <button data-go="voz"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="9" stroke-dasharray="2 3"/></svg>Voz</button>
+ <button data-go="router"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 9a15 15 0 0 1 20 0M5 13a10 10 0 0 1 14 0M8.5 16.5a5 5 0 0 1 7 0"/><circle cx="12" cy="20" r="1"/></svg>Router</button>
+ <button data-go="ajustes"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>Ajustes</button>
+</div></nav>
+
+<script>
+{
+const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
+const esc=t=>String(t??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt=(n,d=1)=>n==null||isNaN(n)?'–':Number(n).toLocaleString('es',{maximumFractionDigits:d});
+const RUTA={legion:['var(--cy)','Legion · Gemma 4 E4B · local'],profundo:['var(--vi)','Legion · Gemma 4 12B · local'],
+ cerebro:['var(--gr)','Cerebro de casa · Tailscale'],claude:['var(--mg)','Claude']};
+let E={},N=null,vista='home';
+
+/* ---------- navegación */
+function go(v){
+ vista=v;$$('.view').forEach(x=>x.classList.toggle('on',x.id==='v-'+v));
+ $$('.tabs button').forEach(b=>b.classList.toggle('on',b.dataset.go===v));
+ if(v==='router')red();
+ if(v==='ajustes')medidas();
+ scrollTo({top:0});
+}
+$$('[data-go]').forEach(b=>b.addEventListener('click',()=>go(b.dataset.go)));
+
+/* ---------- estado */
+function saludo(){const h=new Date().getHours();return(h<6?'Buenas noches':h<13?'Buenos días':h<20?'Buenas tardes':'Buenas noches')+(NOMBRE?', '+NOMBRE:'')}
+let NOMBRE=localStorage.getItem('legion-nombre')||'';
+function quien(){return NOMBRE||'quien usa esta Legion'}
+function pedirNombre(){const n=(prompt('¿Cómo te llamas? Tu Legion te saludará por tu nombre.',NOMBRE)||'').trim();if(!n)return;
+ fetch('/api/nombre',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({nombre:n})}).then(r=>r.json()).then(p=>{NOMBRE=p.nombre||n;localStorage.setItem('legion-nombre',NOMBRE);$('#saludo').textContent=saludo();if($('#p-nom'))$('#p-nom').textContent=NOMBRE+' · '+(p.equipo||'')}).catch(()=>{})}
+function anillo(id,pct){$(id).style.width=Math.max(0,Math.min(100,pct||0))+'%'}
+const MESES=['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'];
+function mes(v){const m=/^(\d{4})-(\d{2})/.exec(v||'');return m?MESES[+m[2]-1]+' '+m[1]:''}
+async function estado(){
+ $('#hora').textContent=new Date().toLocaleTimeString('es',{hour:'2-digit',minute:'2-digit'});
+ $('#saludo').textContent=saludo();
+ try{E=await (await fetch('/api/estado',{cache:'no-store'})).json()}catch{$('#conxtxt').textContent='sin conexión';$('#conxdot').style.background='var(--mg)';return}
+ N=E.nucleo;
+ if(E.actualizar)actualizar(E.actualizar);
+ if(E.persona!==undefined){if(E.persona&&E.persona!==NOMBRE){NOMBRE=E.persona;localStorage.setItem('legion-nombre',NOMBRE);$('#saludo').textContent=saludo()}
+  $('#p-nom').textContent=E.persona||'Sin nombre todavía';
+  if(!E.persona&&!sessionStorage.getItem('nombre-pedido')){sessionStorage.setItem('nombre-pedido','1');setTimeout(pedirNombre,600)}}
+ const ts=E.tailscale||{};
+ $('#conxtxt').textContent=E.red==='wifi-propia'?'Legion‑IA':ts.en_linea?'Tailscale':'red local';
+ $('#conxdot').style.background=N?'var(--gr)':'var(--am)';
+ const apps=E.apps||{};
+ [['#t-img','imagenes'],['#harness','chat'],['#r-wifi','wifi'],['#a-wifi','wifi'],['#a-estado','estado']].forEach(([s,k])=>{if(apps[k])$(s).href=apps[k]});
+ const fase=E.instalacion||{},listo=fase.fase==='listo';
+ $('#instal').hidden=listo||!fase.fase;
+ if(!listo&&fase.fase)$('#instal').innerHTML=`<b>Preparando la Legion</b> · ${esc(fase.fase)}: ${esc(fase.detalle||'')}`;
+ if(!N){$('#sub').textContent=listo?'El Núcleo se está reiniciando…':'Instalando por primera vez; esto tarda un rato.';return}
+ const cargado=N.modelo_cargado||[],pro=cargado.includes(N.profundo),rap=cargado.includes(N.rapido);
+ const perf=N.perfil_activo||N.perfil,tok=N.tok_s||{};
+ $('#sub').textContent=(N.privado?'Modo privado: nada sale de la Legion. ':'Todo listo. ')+(perf?`Perfil ${perf}${N.perfil==='auto'?' (auto)':''}.`:'');
+ $('#coreinfo').textContent=pro?`Gemma 4 12B cargado${tok.profundo?' · '+fmt(tok.profundo)+' tok/s':''}`:
+  rap?`Gemma 4 E4B cargado${tok.rapido?' · '+fmt(tok.rapido)+' tok/s':''}`:N.imagenes?'Generando una imagen…':'Cargando el modelo…';
+ $('#s-bat').textContent=N.bateria==null?'–':N.bateria+' %';$('#s-batl').textContent=N.cargando?'cargando':'batería';anillo('#r-bat',N.bateria);
+ $('#s-temp').textContent=N.temp_c==null?'–':N.temp_c+' °C';anillo('#r-temp',(N.temp_c||0)/95*100);
+ $('#s-temp').style.color=N.caliente?'var(--mg)':'';
+ $('#s-w').textContent=N.vatios==null?'–':fmt(N.vatios)+' W';$('#s-perf').textContent=perf||'perfil';anillo('#r-w',(N.vatios||0)/30*100);
+ $('#s-mem').textContent=fmt(N.mem_libre_gb);anillo('#r-mem',N.mem_libre_gb/N.mem_total_gb*100);
+ const w=N.wikipedia||{},libs=w.libros||[],wp=libs.find(l=>l.nombre.startsWith('wikipedia'));
+ $('#wikiinfo').textContent=w.estado==='descargando'?`Actualizando · ${Math.round((w.progreso||0)*100)} %`:wp?`Offline · ${wp.sabor==='mini'?'resúmenes':'completa'} · ${mes(wp.version)}`:'Offline · Wikivoyage';
+ // ajustes
+ $$('#perfiles button').forEach(b=>{const on=b.dataset.perfil===N.perfil;b.classList.toggle('on',on);b.setAttribute('aria-pressed',on)});
+ $('#e-nota').textContent=`Ahora: ${perf||'–'}${N.caliente?' (bajado por calor)':''} · control: ${N.metodo_energia||'no disponible'} · límite de carga: ${N.limite_carga?N.limite_carga+' %':'no disponible en este kernel'}`;
+ $('#m-rap').textContent=rap?`Cargado${tok.rapido?' · '+fmt(tok.rapido)+' tok/s':''}`:'Descargado ahora (vuelve solo)';
+ $('#m-pro').textContent=N.bateria_baja?'Batería baja: solo el rápido':pro?`Cargado${tok.profundo?' · '+fmt(tok.profundo)+' tok/s':''} · se va a los 5 min sin uso`:'Bajo pedido; se va a los 5 min sin uso';
+ if(!$('#b-pro').dataset.ocupado){$('#b-pro').textContent=pro?'Descargar':'Cargar';$('#b-pro').disabled=!!N.bateria_baja&&!pro}
+ $('#t-priv').setAttribute('aria-pressed',!!N.privado);
+ if(libs.length)$('#w-ver').textContent=libs.map(l=>`${l.nombre.startsWith('wikipedia')?'Wikipedia':'Wikivoyage'}${l.sabor==='mini'?' (resúmenes)':''} · ${mes(l.version)}`).join('  ·  ');
+ const est={descargando:'Descargando la versión nueva…',verificando:'Comprobando que llegó entera…',instalando:'Instalando sin cortar el servicio…',
+  al_dia:w.mensaje||'Al día.',esperando_cargador:'Hay versión nueva: espera al cargador.',datos_moviles:'Hay versión nueva: espera una Wi‑Fi que no sea del celular.',
+  sin_espacio:'No hay espacio libre suficiente.',sin_internet:'Sin internet para revisar.',error:'Error: '+(w.mensaje||'ver registros')}[w.estado];
+ if(est)$('#w-est').textContent=est;
+ $('#w-barra').hidden=w.estado!=='descargando';$('#w-prog').style.width=Math.round((w.progreso||0)*100)+'%';
+}
+async function post(url,datos){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(datos||{})});return r.json().catch(()=>({}))}
+
+$$('#perfiles button').forEach(b=>b.onclick=async()=>{await post('/nucleo/perfil',{perfil:b.dataset.perfil});estado()});
+$('#t-priv').onclick=async()=>{await post('/nucleo/privado',{privado:$('#t-priv').getAttribute('aria-pressed')!=='true'});estado()};
+$('#b-pro').onclick=async()=>{const b=$('#b-pro'),cargar=b.textContent==='Cargar';b.dataset.ocupado=1;b.disabled=true;b.textContent=cargar?'Cargando…':'Descargando…';
+ const r=await post('/nucleo/modelo',cargar?{cargar:'profundo'}:{descargar:'profundo'});if(r.error)alert(r.error);delete b.dataset.ocupado;b.disabled=false;estado()};
+$('#b-nom').onclick=pedirNombre;
+function actualizar(u){$('#u-ver').textContent='Cerebro IA '+(u.actual||'');
+ const est={bajando:'Bajando la versión nueva…',instalando:'Instalando…',disponible:'Hay una versión nueva: '+(u.disponible||''),revertido:'La versión nueva falló y volvió sola a la anterior.',error:'No se pudo actualizar.'}[u.estado];
+ $('#u-est').textContent=(est||u.mensaje||'Al día.')+(u.revisado?' · revisado '+u.revisado:'');
+ $$('#canales button').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.canal===(u.canal||'estable'))))}
+async function postAct(d){try{actualizar(await (await fetch('/api/actualizar',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)})).json())}catch{}}
+$('#b-act').onclick=()=>{postAct({accion:'buscar'});$('#u-est').textContent='Buscando…'};
+$$('#canales button').forEach(b=>b.onclick=()=>postAct({canal:b.dataset.canal}));
+$('#b-medir').onclick=async()=>{$('#b-medir').disabled=true;await post('/nucleo/medir');$('#med-fecha').textContent='Midiendo… tarda unos minutos.';setTimeout(()=>{$('#b-medir').disabled=false;medidas()},240000)};
+$('#b-wiki').onclick=async()=>{await post('/nucleo/wikipedia/actualizar');$('#w-est').textContent='Revisando si hay versión nueva…';setTimeout(estado,4000)};
+async function medidas(){
+ try{const m=await (await fetch('/nucleo/medidas',{cache:'no-store'})).json();
+  const filas=Object.entries(m.modelos||{}).map(([k,v])=>`<tr><td>${k==='rapido'?'Rápido':'Profundo'}</td><td class="n">${v.gen_tok_s?fmt(v.gen_tok_s)+' tok/s':'–'}</td><td class="n">${v.prefill_tok_s?fmt(v.prefill_tok_s,0)+' tok/s':'–'}</td><td class="n">${v.mem_pico_usada_gb?fmt(v.mem_pico_usada_gb)+' GB':'–'}</td></tr>`);
+  if(filas.length)$('#medidas').innerHTML=filas.join('');
+  if(m.fecha)$('#med-fecha').textContent=`Medido el ${m.fecha}. Memoria = uso total del equipo en el pico.`;
+ }catch{}
+}
+
+/* ---------- router (solo lectura en v1.5) */
+async function red(){
+ try{const r=await (await fetch('/nucleo/red',{cache:'no-store'})).json();
+  const n=(r.equipos||[]).length;
+  $('#r-ent').textContent=r.wifi_propia?'—':(r.entrada&&r.entrada.ssid)||'cable';
+  $('#r-sub').textContent=r.wifi_propia?'Sin internet: la Legion emite su propia Wi‑Fi «Legion‑IA».':`Entrada: ${r.entrada?'«'+r.entrada.ssid+'»':'—'} · salida: Tailscale y red local`;
+  $('#r-tog').setAttribute('aria-pressed',!!r.wifi_propia);
+  $('#r-propia').textContent=r.wifi_propia?'Activa ahora':'Se enciende sola si no hay internet';
+  $('#r-n').textContent=n;$('#rtinfo').textContent=r.wifi_propia?`Legion‑IA activa · ${n} equipos`:'Wi‑Fi Legion‑IA';
+  $('#devs').innerHTML=n?r.equipos.map(d=>`<div class="dev"><span>${esc(d.nombre)}</span><span style="color:var(--mute)">${esc(d.mac)}</span></div>`).join(''):'<div class="vacio">Ninguno por ahora.</div>';
+ }catch{}
+}
+
+/* ---------- chat con punto de ruta */
+const SISTEMA=()=>({role:'system',content:'Eres el asistente personal de '+quien()+' en su Legion Go (Legion IA). Respondes en español salvo que te hablen en otro idioma, claro y al grano.'});
+let hist=[];try{hist=JSON.parse(localStorage.getItem('legion-chat')||'[]')}catch{}
+let priv=false,abort=null;
+function md(t){
+ return esc(t).split(/```/).map((b,i)=>i%2?`<pre>${b.replace(/^\w*\n/,'')}</pre>`:b.split(/\n{2,}/).map(p=>`<p>${p.replace(/\*\*(.+?)\*\*/g,'<b>$1</b>').replace(/`([^`]+)`/g,'<code>$1</code>').replace(/\n/g,'<br>')}</p>`).join('')).join('');
+}
+function pinta(d,m){
+ if(m.role==='user'){d.textContent=m.content;return}
+ const r=RUTA[m.ruta];
+ d.innerHTML=(m.pensando?'<p style="color:var(--mute)">Pensando a fondo…</p>':md(m.content||''))+(r?`<div class="route"><span class="dot" style="background:${r[0]}"></span>${esc(r[1])}</div>`:'');
+}
+function burbuja(m){const d=document.createElement('div');d.className='m '+(m.role==='user'?'me':'ai');pinta(d,m);$('#msgs').appendChild(d);return d}
+function guardar(){localStorage.setItem('legion-chat',JSON.stringify(hist.slice(-40)))}
+function ultimo(q){$('#ultimo').textContent='Última: «'+q.slice(0,46)+(q.length>46?'…':'')+'»'}
+function redibujar(){
+ $('#msgs').innerHTML='';
+ if(!hist.length)burbuja({role:'assistant',content:'Hola, soy el Núcleo. Te digo siempre dónde contesto: en la Legion, en el Cerebro de casa o en Claude.',ruta:'legion'});
+ hist.forEach(burbuja);
+ const u=[...hist].reverse().find(m=>m.role==='user');if(u)ultimo(u.content);
+}
+async function leerSSE(resp,alTrozo){
+ const rd=resp.body.getReader(),dec=new TextDecoder();let buf='';
+ for(;;){const {done,value}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});
+  let i;while((i=buf.indexOf('\n\n'))>=0){const ev=buf.slice(0,i);buf=buf.slice(i+2);
+   for(const l of ev.split('\n')){if(!l.startsWith('data: '))continue;const x=l.slice(6);if(x==='[DONE]')return;try{alTrozo(JSON.parse(x))}catch{}}}}
+}
+async function preguntarNucleo(mensajes,{modelo='auto',privado=false,prioridad='chat',alTexto,alRuta,alPensar}){
+ abort=new AbortController();
+ const r=await fetch('/nucleo/v1/chat/completions',{method:'POST',signal:abort.signal,headers:{'Content-Type':'application/json','X-Legion-Prioridad':prioridad},
+  body:JSON.stringify({model:modelo,stream:true,privado,prioridad,messages:mensajes})});
+ if(!r.ok){let e='';try{e=(await r.json()).error;e=(e&&e.message)||e}catch{}throw new Error(e||('HTTP '+r.status))}
+ const cab=r.headers.get('X-Legion-Ruta');if(cab)alRuta(cab);
+ await leerSSE(r,d=>{
+  const t=(d.choices||[]).map(c=>(c.delta||{}).content||'').join('');if(t)alTexto(t);
+  if(alPensar&&(d.choices||[]).some(c=>(c.delta||{}).reasoning))alPensar();
+  if(d.legion_ruta)alRuta(d.legion_ruta);
+ });
+}
+async function preguntar(q){
+ q=q.trim();if(!q||abort)return;
+ hist.push({role:'user',content:q});burbuja(hist.at(-1));ultimo(q);
+ const m={role:'assistant',content:'',ruta:null},d=burbuja(m);d.classList.add('typing');
+ d.scrollIntoView({block:'end',behavior:'smooth'});
+ $('#enviar').textContent='■';$('#enviar').classList.add('stop');
+ try{
+  await preguntarNucleo([SISTEMA(),...hist.slice(-12).map(({role,content})=>({role,content}))],{privado:priv,
+   alTexto:t=>{m.content+=t;m.pensando=false;pinta(d,m);d.scrollIntoView({block:'end'})},alRuta:r=>{m.ruta=r;pinta(d,m)},
+   alPensar:()=>{if(!m.content&&!m.pensando){m.pensando=true;pinta(d,m)}}});
+ m.pensando=false;
+ }catch(e){if(e.name!=='AbortError')m.content+=(m.content?'\n\n':'')+'No pude contestar: '+e.message}
+ d.classList.remove('typing');pinta(d,m);
+ if(m.content){hist.push({role:'assistant',content:m.content,ruta:m.ruta});guardar()}
+ abort=null;$('#enviar').textContent='↑';$('#enviar').classList.remove('stop');
+ estado();
+}
+$('#form').addEventListener('submit',e=>{e.preventDefault();if(abort){abort.abort();return}const q=$('#q').value;$('#q').value='';preguntar(q)});
+$$('[data-priv]').forEach(b=>b.onclick=()=>{priv=b.dataset.priv==='priv';$$('[data-priv]').forEach(x=>{x.classList.toggle('on',x===b);x.setAttribute('aria-pressed',x===b)})});
+$('#hints').innerHTML=['¿Qué ver en Lisboa en un día?','Razona a fondo: ¿comprar o alquilar?','Usa Claude para revisar mi plan'].map(h=>`<button type="button">${esc(h)}</button>`).join('');
+$$('#hints button').forEach(b=>b.onclick=()=>preguntar(b.textContent));
+$('#borrar').onclick=()=>{hist=[];guardar();redibujar()};
+redibujar();
+
+/* ---------- voz: toca y habla (prioridad voz en el Núcleo; habla frase por frase) */
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+$('#wave').innerHTML=Array.from({length:22},()=>'<i></i>').join('');
+let ondas=null;
+function barras(on){clearInterval(ondas);if(on)ondas=setInterval(()=>$$('#wave i').forEach(i=>i.style.height=(6+Math.random()*28)+'px'),110);else $$('#wave i').forEach(i=>i.style.height='4px')}
+function vozEs(){const v=speechSynthesis.getVoices();return v.find(x=>/es[-_](MX|US|419)/i.test(x.lang))||v.find(x=>/^es/i.test(x.lang))}
+function decir(t){if(!('speechSynthesis' in window)||!t.trim())return;const u=new SpeechSynthesisUtterance(t.replace(/[*#_`]/g,''));u.lang='es-ES';const v=vozEs();if(v)u.voice=v;u.rate=1.05;speechSynthesis.speak(u)}
+function rutaVoz(r){const x=RUTA[r];if(x)$('#vruta').innerHTML=`<i class="dot" style="background:${x[0]}"></i>${esc(x[1])}`}
+async function responderVoz(texto){
+ const box=$('#vbox');box.classList.remove('listening');box.classList.add('thinking');barras(false);
+ $('#vstate').textContent='Pensando…';$('#vtext').textContent='«'+texto+'»';
+ let todo='',pend='',primera=null;const t0=performance.now();
+ try{
+  await preguntarNucleo([{role:'system',content:'Eres el asistente de voz de '+quien()+' en su Legion Go. Contestas en español, cálido y breve (2 a 4 frases), sin listas ni markdown: se lee en voz alta.'},
+   {role:'user',content:texto}],{modelo:'rapido',prioridad:'voz',alRuta:rutaVoz,
+   alTexto:t=>{todo+=t;pend+=t;if(primera==null)primera=performance.now()-t0;$('#vstate').textContent='Respuesta';$('#vtext').textContent=todo;
+    const m=pend.match(/^([\s\S]*?[.!?…:;])\s/);if(m){decir(m[1]);pend=pend.slice(m[0].length)}}});
+  decir(pend);
+  if(primera!=null)$('#vstate').textContent=`Respuesta · primera palabra en ${fmt(primera/1000)} s`;
+ }catch(e){if(e.name!=='AbortError'){$('#vstate').textContent='No pude contestar';$('#vtext').textContent=e.message}}
+ abort=null;box.classList.remove('thinking');
+}
+$('#orb').onclick=()=>{
+ if(abort){abort.abort();speechSynthesis.cancel();return}
+ if('speechSynthesis' in window)speechSynthesis.cancel();
+ if(!SR){
+  const t=prompt(location.protocol==='https:'?'Este navegador no reconoce voz. Escribe tu pregunta:':'La voz del navegador necesita entrar por https (app de Tailscale). Mientras, escríbela:');
+  if(t)responderVoz(t);return;
+ }
+ const rec=new SR();rec.lang='es-ES';rec.interimResults=true;rec.maxAlternatives=1;
+ const box=$('#vbox');box.classList.add('listening');barras(true);$('#vstate').textContent='Te escucho…';$('#vtext').textContent='';
+ let final='',fallo=false;
+ rec.onresult=e=>{let t='';for(const r of e.results){t+=r[0].transcript;if(r.isFinal)final=t}$('#vtext').textContent=t};
+ rec.onerror=e=>{fallo=true;box.classList.remove('listening');barras(false);$('#vstate').textContent='No te oí';$('#vtext').textContent=e.error==='not-allowed'?'Permite el micrófono para esta página.':'Toca el núcleo e inténtalo otra vez.'};
+ rec.onend=()=>{barras(false);box.classList.remove('listening');if(fallo)return;const t=(final||$('#vtext').textContent).trim();if(t)responderVoz(t);else $('#vstate').textContent='Toca para hablar'};
+ rec.start();
+};
+
+estado();setInterval(estado,5000);
+setInterval(()=>{if(vista==='router')red()},10000);
+if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
+}
+</script>
+</body>
+</html>

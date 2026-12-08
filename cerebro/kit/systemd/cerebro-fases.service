@@ -1,0 +1,15 @@
+[Unit]
+Description=Cerebro: instalación del nodo GPU por fases (primer arranque; sigue donde iba)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/opt/cerebro/bin/cerebro-fases
+Restart=on-failure
+RestartSec=120
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

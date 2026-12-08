@@ -1,0 +1,94 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["mcp>=1.2", "httpx"]
+# ///
+"""Herramientas «buscar_wikipedia» y «leer_articulo» para el chat (servidor MCP por stdio).
+
+Consultan la Wikipedia y la Wikivoyage offline de la Legion (kiwix-serve en 127.0.0.1:8090/wiki):
+funcionan sin internet, en avión o en el metro.
+"""
+import html
+import re
+import xml.etree.ElementTree as ET
+
+import httpx
+from mcp.server.fastmcp import FastMCP
+
+KIWIX = "http://127.0.0.1:8090"
+RAIZ = "/wiki"
+mcp = FastMCP("wikipedia")
+
+
+def libros(c):
+    """Nombres internos de los libros servidos (p. ej. wikipedia_es_all_nopic_2026-10)."""
+    xml = c.get(f"{KIWIX}{RAIZ}/catalog/v2/entries?count=50", timeout=10).text
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    r = []
+    for e in ET.fromstring(xml).findall("a:entry", ns):
+        for l in e.findall("a:link", ns):
+            if l.get("type") == "text/html" and "/content/" in l.get("href", ""):
+                r.append((e.findtext("a:title", "", ns), l.get("href").rstrip("/").split("/content/")[-1]))
+    return r
+
+
+def texto(h):
+    h = re.sub(r"(?is)<(script|style|table|sup)[^>]*>.*?</\1>", " ", h)
+    h = re.sub(r"(?i)<br\s*/?>|</p>|</h[1-6]>|</li>", "\n", h)
+    h = html.unescape(re.sub(r"<[^>]+>", " ", h))
+    return re.sub(r"[ \t]+", " ", re.sub(r"\n\s*\n+", "\n\n", h)).strip()
+
+
+@mcp.tool()
+def buscar_wikipedia(consulta: str, fuente: str = "wikipedia") -> str:
+    """Busca en la Wikipedia offline de la Legion (o en la guía de viajes Wikivoyage con fuente="wikivoyage").
+
+    consulta: palabras clave en español (p. ej. "Machu Picchu", "fotosíntesis").
+    Devuelve hasta 6 resultados con título, enlace y un extracto. Usa leer_articulo para leer uno entero.
+    """
+    with httpx.Client() as c:
+        try:
+            todos = libros(c)
+        except Exception:
+            return "La Wikipedia offline no está lista todavía en la Legion."
+        elegidos = [x for x in todos if fuente.lower() in x[1].lower()] or todos
+        if not elegidos:
+            return "No hay libros de Wikipedia instalados."
+        nombre = elegidos[0][1]
+        salida = []
+        try:
+            r = c.get(f"{KIWIX}{RAIZ}/search", params={"books.name": nombre, "pattern": consulta, "format": "xml",
+                                                        "pageLength": 6}, timeout=20)
+            for it in ET.fromstring(r.text).iter("item"):
+                salida.append(f"- {it.findtext('title')}\n  enlace: {it.findtext('link')}\n  "
+                              f"{texto(it.findtext('description') or '')[:300]}")
+        except Exception:
+            pass
+        if not salida:  # sin índice de texto completo: sugerencias por título
+            try:
+                for s in c.get(f"{KIWIX}{RAIZ}/suggest", params={"content": nombre, "term": consulta, "count": 6},
+                               timeout=10).json():
+                    if s.get("path"):
+                        salida.append(f"- {s.get('value') or s.get('label')}\n  enlace: {RAIZ}/content/{nombre}/{s['path']}")
+            except Exception:
+                pass
+        return "\n".join(salida) if salida else f"Sin resultados para «{consulta}» en {nombre}."
+
+
+@mcp.tool()
+def leer_articulo(enlace: str) -> str:
+    """Lee un artículo de la Wikipedia offline. enlace: el que devolvió buscar_wikipedia (empieza por /wiki/content/)."""
+    if not enlace.startswith("/"):
+        enlace = "/" + enlace.split("://", 1)[-1].split("/", 1)[-1]
+    with httpx.Client(follow_redirects=True) as c:
+        try:
+            r = c.get(f"{KIWIX}{enlace}", timeout=20)
+            r.raise_for_status()
+        except Exception as ex:
+            return f"No pude abrir el artículo: {ex}"
+        t = texto(r.text)
+        return t[:8000] + ("\n\n[…artículo recortado]" if len(t) > 8000 else "")
+
+
+if __name__ == "__main__":
+    mcp.run()

@@ -1,0 +1,14 @@
+[Unit]
+Description=Cerebro IA: web de DeepSeek Harness
+Wants=network-online.target ollama.service
+After=network-online.target ollama.service tailscaled.service
+
+[Service]
+User=cerebro
+Group=cerebro
+ExecStart=/opt/cerebro/bin/cerebro-dsh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

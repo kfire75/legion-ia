@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Nombre de quien usa esta Legion: personaliza el saludo y el nombre del equipo.
+
+  cerebro-nombre "Karim"     guarda /etc/cerebro/persona.json y renombra el equipo a legion-ia-karim
+                             (legion-ia-karim-2 si ese nombre ya existe en Tailscale) y su Wi-Fi propia a «Legion-IA-Karim»
+  cerebro-nombre             muestra el nombre actual (JSON)
+La Wi-Fi propia toma el nombre nuevo la próxima vez que se crea (así el celular conectado no se corta).
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import unicodedata
+
+ETC = "/etc/cerebro"
+PERSONA = os.path.join(ETC, "persona.json")
+CONF = os.path.join(ETC, "nodo.conf")
+
+
+def ascii_(t):
+    return unicodedata.normalize("NFKD", t).encode("ascii", "ignore").decode()
+
+
+def poner_conf(clave, valor):
+    lineas = open(CONF).read().splitlines() if os.path.exists(CONF) else []
+    nueva, hecho = f'{clave}="{valor}"', False
+    for i, l in enumerate(lineas):
+        if l.strip().startswith(clave + "="):
+            lineas[i], hecho = nueva, True
+    if not hecho:
+        lineas.append(nueva)
+    tmp = CONF + ".tmp"
+    open(tmp, "w").write("\n".join(lineas) + "\n")
+    os.replace(tmp, CONF)
+
+
+def nombres_tailscale():
+    try:
+        d = json.loads(subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=10).stdout)
+        return {(p.get("HostName") or "").lower() for p in (d.get("Peer") or {}).values()}
+    except Exception:
+        return set()
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(open(PERSONA).read() if os.path.exists(PERSONA) else "{}")
+        return
+    nombre = " ".join(sys.argv[1:]).strip()[:40]
+    nombre = re.sub(r"[\x00-\x1f<>\"'`\\]", "", nombre).strip()
+    if not nombre:
+        sys.exit("Falta el nombre")
+    corto = re.sub(r"[^a-z0-9]+", "-", ascii_(nombre).lower()).strip("-")[:20] or "legion"
+    equipo = f"legion-ia-{corto}"
+    otros = nombres_tailscale()
+    n = 2
+    while equipo in otros:
+        equipo = f"legion-ia-{corto}-{n}"; n += 1
+    wifi = "Legion-IA-" + (re.sub(r"[^A-Za-z0-9]+", "", ascii_(nombre).title()) or "Legion")[:20]
+    os.makedirs(ETC, exist_ok=True)
+    persona = {"nombre": nombre, "equipo": equipo, "wifi": wifi, "desde": time.strftime("%Y-%m-%d %H:%M:%S")}
+    tmp = PERSONA + ".tmp"
+    open(tmp, "w").write(json.dumps(persona, ensure_ascii=False, indent=1))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, PERSONA)
+    poner_conf("NOMBRE", equipo)
+    poner_conf("WIFI_PROPIA", wifi)
+    # el equipo cambia de nombre ya (la red local y Tailscale); la Wi-Fi propia, la próxima vez que se cree
+    subprocess.run(["hostnamectl", "set-hostname", equipo])
+    try:
+        hosts = [l for l in open("/etc/hosts").read().splitlines() if not l.startswith("127.0.1.1")]
+        open("/etc/hosts", "w").write("\n".join(hosts + [f"127.0.1.1 {equipo}"]) + "\n")
+    except OSError:
+        pass
+    subprocess.run(["tailscale", "set", f"--hostname={equipo}"], capture_output=True)
+    subprocess.run(["systemctl", "try-restart", "--no-block", "cerebro-dsh.service", "cerebro-vigia.service"])
+    print(json.dumps(persona, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

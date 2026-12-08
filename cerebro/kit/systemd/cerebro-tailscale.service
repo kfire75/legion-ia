@@ -1,0 +1,12 @@
+[Unit]
+Description=Cerebro: unir el nodo a Tailscale y mantenerlo unido
+After=tailscaled.service network-online.target
+Wants=tailscaled.service
+
+[Service]
+ExecStart=/opt/cerebro/bin/cerebro-tailscale
+Restart=always
+RestartSec=20
+
+[Install]
+WantedBy=multi-user.target
