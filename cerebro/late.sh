@@ -12,6 +12,7 @@ date
 V=$(awk '{print $1; exit}' /cdrom/cerebro/kit/VERSION)
 mkdir -p $T/opt/cerebro/versiones/$V $T/etc/cerebro $T/var/lib/cerebro/fases
 cp -a /cdrom/cerebro/kit/. $T/opt/cerebro/versiones/$V/
+chown -R root:root $T/opt/cerebro/versiones/$V
 chmod 755 $T/opt/cerebro/versiones/$V/bin/* $T/opt/cerebro/versiones/$V/lib.sh
 ln -sfn versiones/$V $T/opt/cerebro/actual
 for e in bin lib.sh portada refind-tema systemd conf VERSION; do ln -sfn actual/$e $T/opt/cerebro/$e; done
