@@ -15,7 +15,7 @@ cp -a /cdrom/cerebro/kit/. $T/opt/cerebro/versiones/$V/
 chown -R root:root $T/opt/cerebro/versiones/$V
 chmod 755 $T/opt/cerebro/versiones/$V/bin/* $T/opt/cerebro/versiones/$V/lib.sh
 ln -sfn versiones/$V $T/opt/cerebro/actual
-for e in bin lib.sh portada refind-tema systemd conf VERSION; do ln -sfn actual/$e $T/opt/cerebro/$e; done
+for e in bin lib.sh portada refind-tema refind-bin systemd conf VERSION; do ln -sfn actual/$e $T/opt/cerebro/$e; done
 [ -s /cdrom/cerebro/llaves/actualizar.pub ] && install -m 644 /cdrom/cerebro/llaves/actualizar.pub $T/etc/cerebro/actualizar.pub
 for f in /cdrom/cerebro/kit/conf/*; do
   [ -e "$T/etc/cerebro/$(basename "$f")" ] || cp "$f" $T/etc/cerebro/

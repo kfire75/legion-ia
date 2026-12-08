@@ -99,7 +99,7 @@ fase_dsh() {
     reintentar 3 bash -c 'curl -fsSL https://deb.nodesource.com/setup_22.x | bash -' || return 1
     apt_instalar nodejs || return 1
   fi
-  command -v dsh >/dev/null || reintentar 3 npm install -g @deepseek-ai/dsh || return 1
+  command -v dsh >/dev/null || reintentar 3 npm install -g @deepseek-ai/dsh@latest || return 1
   # buscador web sin llaves (DuckDuckGo) como servidor MCP: la búsqueda propia de dsh solo funciona con la API de DeepSeek
   if ! command -v uvx >/dev/null; then
     reintentar 3 bash -c 'curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin INSTALLER_NO_MODIFY_PATH=1 sh' || return 1
@@ -213,7 +213,7 @@ fase_energia() {
   # el perfil de la plataforma o power-profiles-daemon.
   apt_instalar power-profiles-daemon >/dev/null 2>&1 || true
   if [ ! -x /usr/local/bin/ryzenadj ]; then
-    apt_instalar build-essential cmake libpci-dev git || return 1
+    apt_instalar build-essential cmake pkg-config libpci-dev git || return 1
     rm -rf /tmp/ryzenadj
     reintentar 3 git clone -q --depth 1 https://github.com/FlyGoat/RyzenAdj /tmp/ryzenadj || return 1
     (cd /tmp/ryzenadj && mkdir -p build && cd build && cmake -DCMAKE_BUILD_TYPE=Release .. >/dev/null && make -j"$(nproc)" >/dev/null) || return 1
@@ -314,6 +314,19 @@ fase_refind() {
   local R=/boot/efi/EFI/refind
   mkdir -p "$R/themes/legion"; cp -f /opt/cerebro/refind-tema/* "$R/themes/legion/"
   grep -q '^include themes/legion/theme.conf' "$R/refind.conf" || echo 'include themes/legion/theme.conf' >> "$R/refind.conf"
+  # Sin drivers de sistemas de archivos: Ubuntu arranca por grubx64.efi y Bazzite por su propio shim, los dos en FAT.
+  # El driver ext4 de rEFInd se cuelga en algunos firmware UEFI (probado en OVMF): pantalla negra sin menú.
+  if [ -d "$R/drivers_x64" ]; then mkdir -p "$R/drivers_off"; mv -f "$R"/drivers_x64/* "$R/drivers_off/" 2>/dev/null; rmdir "$R/drivers_x64" 2>/dev/null; fi
+  # rEFInd 0.14.2 en lugar del 0.13.2 de Ubuntu 24.04: el 0.13.2 se cuelga en «Booting OS» desde el segundo arranque
+  # (probado en VM: 0.13.2 colgado; 0.14.2 cuatro reinicios seguidos bien). Binario de Debian, sha256 fijo en el kit.
+  local B=/opt/cerebro/refind-bin
+  if [ -f "$B/refind_x64.efi" ] && (cd "$B" && sha256sum -c SHA256 >/dev/null 2>&1); then
+    cmp -s "$B/refind_x64.efi" "$R/refind_x64.efi" || { cp -f "$R/refind_x64.efi" "$R/refind_x64-0.13.efi.bak" 2>/dev/null; cp -f "$B/refind_x64.efi" "$R/refind_x64.efi"; }
+    apt-mark hold refind >/dev/null 2>&1   # que una actualización del paquete no vuelva a poner el 0.13.2
+    log "refind: binario 0.14.2 instalado"
+  else
+    log "refind: AVISO no encuentro el binario 0.14.2 verificado; queda el de Ubuntu"
+  fi
   refind_primero
   log "refind: instalado con el tema Legion"
 }

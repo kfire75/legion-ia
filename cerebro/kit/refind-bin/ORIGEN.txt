@@ -1,0 +1,4 @@
+rEFInd 0.14.2 (refind_x64.efi) del paquete Debian refind_0.14.2-2.1_amd64.deb
+sha256 del .deb: c0362e67b8926d1bcb515cda8bff8aebdc4376bf008fba9c7a440a184840a8b6 (Packages de trixie)
+Ubuntu 24.04 trae 0.13.2, que se cuelga desde el segundo arranque en algunos firmware.
+Licencia: GPLv3 / BSD (ver https://www.rodsbooks.com/refind/).
